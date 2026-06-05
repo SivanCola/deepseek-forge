@@ -1,10 +1,12 @@
 """Tool: deepseek.implement_todo — Generate patch for a specific todo item."""
 
+import re
+
 from . import config
 
 
 IMPLEMENT_TODO_SCHEMA = {
-    "description": "Generate a unified diff patch implementing a specific todo item using DeepSeek",
+    "description": "Generate a code or text unified diff patch implementing a specific todo item using DeepSeek",
     "inputSchema": {
         "type": "object",
         "properties": {
@@ -43,10 +45,49 @@ IMPLEMENT_TODO_SCHEMA = {
                 "description": "Path to write the patch file",
                 "default": ".deepseek-forge/patch_todo.diff",
             },
+            "template": {
+                "type": "string",
+                "description": "Template name: implement_todo, implement_text_patch, or auto.",
+                "enum": ["implement_todo", "implement_text_patch", "auto"],
+            },
         },
         "required": ["todo_id", "todo_title", "todo_description", "acceptance", "context"],
     },
 }
+
+
+def _is_text_todo(title: str, description: str, files: list[str]) -> bool:
+    combined = f"{title}\n{description}\n" + "\n".join(files)
+    combined = combined.lower()
+    patterns = [
+        r"\bdocs?\b",
+        r"\bdocumentation\b",
+        r"\breadme\b",
+        r"\bchangelog\b",
+        r"\brelease notes?\b",
+        r"\bcopywriting\b",
+        r"\brewrite text\b",
+        r"\bedit text\b",
+        r"\bdraft text\b",
+        r"\bmarkdown file\b",
+        r"\.md\b",
+        r"\.mdx\b",
+        r"\.txt\b",
+        r"\.rst\b",
+        r"文档",
+        r"文案",
+        r"文本",
+        r"发布说明",
+    ]
+    return any(re.search(pattern, combined) for pattern in patterns)
+
+
+def _resolve_template(template_name: str, title: str, description: str, files: list[str]) -> str:
+    if template_name != "auto":
+        return template_name
+    if _is_text_todo(title, description, files):
+        return "implement_text_patch"
+    return "implement_todo"
 
 
 def handle_implement_todo(arguments: dict) -> dict:
@@ -59,8 +100,14 @@ def handle_implement_todo(arguments: dict) -> dict:
     context = arguments["context"]
     state_json = arguments.get("state_json", "")
     output_path = arguments.get("output", ".deepseek-forge/patch_todo.diff")
+    template_name = _resolve_template(
+        arguments.get("template", "auto"),
+        todo_title,
+        todo_description,
+        todo_files,
+    )
 
-    system_prompt = config.read_template("implement_todo")
+    system_prompt = config.read_template(template_name)
 
     user_content = (
         f"# Acceptance Criteria\n\n" + "\n".join(f"- {a}" for a in acceptance) +
@@ -97,4 +144,5 @@ def handle_implement_todo(arguments: dict) -> dict:
         "patch_path": output_path,
         "patch_size": len(diff_text),
         "lines": lines,
+        "template": template_name,
     }

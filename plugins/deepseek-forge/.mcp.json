@@ -4,7 +4,10 @@
       "command": "python3",
       "args": ["mcp/deepseek-mcp/server.py"],
       "env": {
-        "DEEPSEEK_API_KEY": "${DEEPSEEK_API_KEY}"
+        "DEEPSEEK_API_KEY": "${DEEPSEEK_API_KEY}",
+        "DEEPSEEK_MODEL": "${DEEPSEEK_MODEL}",
+        "DEEPSEEK_REASONING_EFFORT": "${DEEPSEEK_REASONING_EFFORT}",
+        "DEEPSEEK_ENABLE_1M_CONTEXT": "${DEEPSEEK_ENABLE_1M_CONTEXT}"
       }
     }
   }

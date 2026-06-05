@@ -43,7 +43,12 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from forge_config import get_artifact_dir, get_max_loops, get_max_parallel_agents
+from forge_config import (
+    get_artifact_dir,
+    get_max_loops,
+    get_max_parallel_agents,
+    is_dry_run_enabled,
+)
 from state import (
     LoopState,
     TodoItem,
@@ -231,6 +236,44 @@ def _extract_json(response_text: str) -> dict:
     return json.loads(text)
 
 
+def _is_text_patch_task(text: str, files: list[str] | None = None) -> bool:
+    """Return True when a task/todo appears to edit repository text files."""
+    combined = text.lower()
+    if files:
+        combined += "\n" + "\n".join(files).lower()
+    patterns = [
+        r"\bdocs?\b",
+        r"\bdocumentation\b",
+        r"\breadme\b",
+        r"\bchangelog\b",
+        r"\brelease notes?\b",
+        r"\bcopywriting\b",
+        r"\brewrite text\b",
+        r"\bedit text\b",
+        r"\bdraft text\b",
+        r"\bmarkdown file\b",
+        r"\.md\b",
+        r"\.mdx\b",
+        r"\.txt\b",
+        r"\.rst\b",
+        r"文档",
+        r"文案",
+        r"文本",
+        r"发布说明",
+    ]
+    import re as _re
+    return any(_re.search(pattern, combined) for pattern in patterns)
+
+
+def _patch_touches_text_files(patch: str) -> bool:
+    """Return True if a unified diff touches docs/text-like file paths."""
+    files: list[str] = []
+    for line in patch.splitlines():
+        if line.startswith("--- a/") or line.startswith("+++ b/"):
+            files.append(line[6:])
+    return _is_text_patch_task("", files)
+
+
 # ---------------------------------------------------------------------------
 # Plan expansion
 # ---------------------------------------------------------------------------
@@ -263,7 +306,9 @@ def implement_todo(
     reasoning_effort: str | None = None,
 ) -> str:
     """Call DeepSeek to generate a patch for a single todo item."""
-    template = _read_template("implement_todo")
+    todo_text = f"{todo.title}\n{todo.description}"
+    template_name = "implement_text_patch" if _is_text_patch_task(todo_text, todo.files) else "implement_todo"
+    template = _read_template(template_name)
     user = (
         f"# Acceptance Criteria\n\n" + "\n".join(f"- {a}" for a in acceptance) +
         f"\n\n# Todo Item\n\n"
@@ -292,7 +337,13 @@ def review_candidate_patch(
     reasoning_effort: str | None = None,
 ) -> dict:
     """Call DeepSeek to review a candidate implementation patch."""
-    template = _read_template("review_candidate_patch")
+    todo_text = f"{todo.title}\n{todo.description}"
+    template_name = (
+        "review_text_patch"
+        if _is_text_patch_task(todo_text, todo.files) or _patch_touches_text_files(patch)
+        else "review_candidate_patch"
+    )
+    template = _read_template(template_name)
     user = (
         f"# Todo Item\n\n"
         f"**ID:** {todo.id}\n**Title:** {todo.title}\n**Description:** {todo.description}\n"
@@ -463,6 +514,10 @@ def run_forward_development_loop(
     context: str = "",
     model: str = "deepseek-v4-pro",
     state: LoopState | None = None,
+    dry_run: bool | None = None,
+    seed_acceptance: list[str] | None = None,
+    seed_plan: str = "",
+    seed_todos: list[dict] | list[TodoItem] | None = None,
 ) -> LoopState:
     """Execute the full forward development loop.
 
@@ -476,6 +531,12 @@ def run_forward_development_loop(
         DeepSeek model name.
     state : LoopState or None
         Resume from an existing state, or create a fresh one.
+    seed_acceptance : list[str] or None
+        Codex-authored acceptance criteria. Requires ``seed_todos`` when set.
+    seed_plan : str
+        Codex-authored implementation plan.
+    seed_todos : list[dict] or list[TodoItem] or None
+        Codex-authored todo list. Requires ``seed_acceptance`` when set.
 
     Returns
     -------
@@ -485,39 +546,80 @@ def run_forward_development_loop(
     artifact_dir = get_artifact_dir()
     artifact_dir.mkdir(parents=True, exist_ok=True)
 
+    resumed_existing_state = state is not None
+    seeded = seed_acceptance is not None or seed_todos is not None or bool(seed_plan)
     if state is None:
-        state = create_state()
-    state.status = "planning"
-    save_state(state)
-
+        if seeded:
+            if not seed_acceptance or not seed_todos:
+                raise ValueError("seed_acceptance and seed_todos are required when seeding the plan")
+            state = create_state(
+                acceptance=list(seed_acceptance),
+                plan=seed_plan,
+                plan_source="codex_seeded",
+                todos=_coerce_seed_todos(seed_todos),
+            )
+            print(
+                f"[dev_loop] Using Codex-seeded plan: "
+                f"{len(state.acceptance)} criteria, {len(state.todos)} todos."
+            )
+        else:
+            state = create_state()
     # Resolve reasoning effort once, so all DeepSeek calls in this run use it
     raw_effort = os.environ.get("DEEPSEEK_REASONING_EFFORT", "").strip()
     reasoning_effort = raw_effort if raw_effort else None
 
     max_parallel = state.max_parallel_agents
+    dry_run_enabled = is_dry_run_enabled() if dry_run is None else dry_run
+    if dry_run_enabled:
+        print("[dev_loop] Dry-run mode enabled: patches will be generated and checked but not applied.")
 
-    # ---- Phase 1: Expand plan -------------------------------------------
-    print(f"[dev_loop] Loop {state.loop_index}: expanding plan...")
-    try:
-        expansion = expand_plan(task, context, model, reasoning_effort)
-        state.acceptance = expansion.get("acceptance", [])
-        state.plan = expansion.get("plan", "")
-        todo_dicts = expansion.get("todos", [])
-        state.todos = [
-            TodoItem(
-                id=t.get("id", f"todo-{i + 1}"),
-                title=t.get("title", ""),
-                description=t.get("description", ""),
-                files=t.get("files", []),
-                status="pending",
-            )
-            for i, t in enumerate(todo_dicts)
-        ]
-    except Exception as e:
-        print(f"[dev_loop] ERROR: Plan expansion failed: {e}", file=sys.stderr)
-        state.status = "failed"
+    if (
+        resumed_existing_state
+        and state.status == "done"
+        and not get_pending_todos(state)
+        and not get_open_bugs(state)
+    ):
+        print("[dev_loop] Resumed state is already done; no work remains.")
+        _write_acceptance_md(state, artifact_dir)
+        _write_plan_md(state, artifact_dir)
+        _write_todo_md(state, artifact_dir)
         save_state(state)
         return state
+
+    # ---- Phase 1: Expand plan -------------------------------------------
+    if not state.acceptance or not state.todos:
+        state.status = "planning"
+        save_state(state)
+        print(f"[dev_loop] Loop {state.loop_index}: expanding plan...")
+        try:
+            expansion = expand_plan(task, context, model, reasoning_effort)
+            state.acceptance = expansion.get("acceptance", [])
+            state.plan = expansion.get("plan", "")
+            state.plan_source = "deepseek_expand_plan"
+            todo_dicts = expansion.get("todos", [])
+            state.todos = [
+                TodoItem(
+                    id=t.get("id", f"todo-{i + 1}"),
+                    title=t.get("title", ""),
+                    description=t.get("description", ""),
+                    files=t.get("files", []),
+                    status="pending",
+                )
+                for i, t in enumerate(todo_dicts)
+            ]
+        except Exception as e:
+            print(f"[dev_loop] ERROR: Plan expansion failed: {e}", file=sys.stderr)
+            state.status = "failed"
+            save_state(state)
+            return state
+    else:
+        if state.plan_source == "unknown":
+            state.plan_source = "resumed"
+        print(
+            f"[dev_loop] Resuming existing plan: "
+            f"{len(state.acceptance)} criteria, {len(state.todos)} todos "
+            f"(source={state.plan_source})."
+        )
 
     # Write human-readable artifacts
     _write_acceptance_md(state, artifact_dir)
@@ -526,93 +628,167 @@ def run_forward_development_loop(
 
     save_state(state)
 
-    # ---- Phase 2: Development loop -------------------------------------
+    if dry_run_enabled and _get_preview_patch_records(state):
+        state.status = "preview_ready"
+        _write_todo_md(state, artifact_dir)
+        save_state(state)
+        print("[dev_loop] Resumed dry-run preview is ready. Skipping project checks and final acceptance.")
+        return state
+
+    # ---- Phase 2/3: Development plus final acceptance retry loop --------
     while True:
-        stop, reason = should_stop_loop(state)
-        if stop:
-            print(f"[dev_loop] Stopping: {reason}")
-            state.status = "failed"
-            save_state(state)
-            return state
+        # ---- Phase 2: Development loop ---------------------------------
+        while True:
+            stop, reason = should_stop_loop(state)
+            if stop:
+                print(f"[dev_loop] Stopping: {reason}")
+                state.status = "failed"
+                save_state(state)
+                return state
 
-        pending = get_pending_todos(state)
-        if not pending and not get_open_bugs(state):
-            print("[dev_loop] All todos done, no open bugs.")
-            break
+            pending = get_pending_todos(state)
+            preview_records = _get_preview_patch_records(state)
+            if not pending and not get_open_bugs(state) and not preview_records:
+                print("[dev_loop] All todos done, no open bugs.")
+                break
 
-        state.loop_index += 1
-        state.status = "implementing"
-        print(f"[dev_loop] --- Loop {state.loop_index}/{state.max_loops} ---")
+            state.loop_index += 1
+            state.status = "implementing"
+            print(f"[dev_loop] --- Loop {state.loop_index}/{state.max_loops} ---")
 
-        # ---- Phase 2a: Implement pending todos (parallel) --------------
-        if pending:
-            _implement_todos_parallel(state, pending, context, model, max_parallel, reasoning_effort)
+            # ---- Phase 2a: Apply Codex-approved preview patches --------
+            if preview_records and not dry_run_enabled:
+                _apply_preview_patches(state)
+                save_state(state)
 
-        # ---- Phase 2b: Review & apply patches --------------------------
-        _review_and_apply(state, context, model, reasoning_effort)
+            # ---- Phase 2a: Implement pending todos (parallel) ----------
+            if pending:
+                _implement_todos_parallel(state, pending, context, model, max_parallel, reasoning_effort)
 
-        # ---- Phase 2c: Run checks --------------------------------------
-        print(f"[dev_loop] Running project checks...")
-        checks_passed, check_log = _run_checks(state)
+            # ---- Phase 2b: Fix already-known bugs ----------------------
+            if not pending and get_open_bugs(state):
+                state.status = "fixing"
+                _attempt_open_bug_fix(
+                    state,
+                    context,
+                    model,
+                    reasoning_effort,
+                    apply_changes=not dry_run_enabled,
+                )
+                save_state(state)
 
-        if checks_passed:
-            state.status = "verifying"
-            save_state(state)
-            print("[dev_loop] Checks passed.")
-            # Only mark in_progress todos as done if they have an applied patch
-            applied_todo_ids = {p.todo_id for p in state.patches if p.applied}
-            for t in state.todos:
-                if t.status == "in_progress":
-                    if t.id in applied_todo_ids:
-                        mark_todo_status(state, t.id, "done")
-                    else:
-                        # Patch was never applied — rewind to pending for retry
-                        mark_todo_status(state, t.id, "pending")
-            break
-        else:
+            # ---- Phase 2c: Review & apply patches ----------------------
+            _review_and_apply(
+                state,
+                context,
+                model,
+                reasoning_effort,
+                apply_changes=not dry_run_enabled,
+            )
+
+            if not dry_run_enabled and get_open_bugs(state):
+                print("[dev_loop] Open bugs remain after implementation/fix attempt. Continuing loop before checks.")
+                save_state(state)
+                continue
+
+            if dry_run_enabled:
+                state.status = "preview_ready"
+                _write_todo_md(state, artifact_dir)
+                save_state(state)
+                print("[dev_loop] Dry-run preview ready. Skipping project checks and final acceptance.")
+                return state
+
+            # ---- Phase 2d: Run checks ----------------------------------
+            print(f"[dev_loop] Running project checks...")
+            checks_passed, check_log = _run_checks(state)
+
+            if checks_passed:
+                state.status = "verifying"
+                save_state(state)
+                print("[dev_loop] Checks passed.")
+                # Only mark in_progress todos as done if they have an applied patch
+                applied_todo_ids = {p.todo_id for p in state.patches if p.applied}
+                for t in state.todos:
+                    if t.status == "in_progress":
+                        if t.id in applied_todo_ids:
+                            mark_todo_status(state, t.id, "done")
+                        else:
+                            # Patch was never applied — rewind to pending for retry
+                            mark_todo_status(state, t.id, "pending")
+                break
+
             state.status = "fixing"
             _handle_check_failure(state, check_log, context, model, reasoning_effort)
             save_state(state)
 
-    # ---- Phase 3: Final acceptance review ------------------------------
-    state.status = "verifying"
-    save_state(state)
+        # ---- Phase 3: Final acceptance review --------------------------
+        state.status = "verifying"
+        save_state(state)
 
-    full_diff = _get_diff_since_base(state)
-    all_checks = "\n\n".join(
-        f"Loop {c.loop_index} ({'PASS' if c.passed else 'FAIL'}):\n"
-        f"{Path(c.output_path).read_text(encoding='utf-8', errors='replace') if c.output_path and Path(c.output_path).is_file() else '(no log)'}"
-        for c in state.check_results
-    )
+        full_diff = _get_diff_since_base(state)
+        all_checks = "\n\n".join(
+            f"Loop {c.loop_index} ({'PASS' if c.passed else 'FAIL'}):\n"
+            f"{Path(c.output_path).read_text(encoding='utf-8', errors='replace') if c.output_path and Path(c.output_path).is_file() else '(no log)'}"
+            for c in state.check_results
+        )
 
-    print("[dev_loop] Running final acceptance review...")
-    try:
-        review = final_acceptance_review(state.acceptance, full_diff, all_checks, model, reasoning_effort)
-        if review.get("accepted", False):
-            state.status = "done"
-            print("[dev_loop] ACCEPTED: All criteria met.")
-        else:
+        print("[dev_loop] Running final acceptance review...")
+        try:
+            review = final_acceptance_review(state.acceptance, full_diff, all_checks, model, reasoning_effort)
+            if review.get("accepted", False):
+                state.status = "done"
+                print("[dev_loop] ACCEPTED: All criteria met.")
+                save_state(state)
+                return state
+
             recommendation = review.get("recommendation", "manual_review")
             remaining = review.get("remaining_issues", [])
             print(f"[dev_loop] NOT ACCEPTED: recommendation={recommendation}, issues={remaining}")
-            if recommendation == "retry" and state.loop_index < state.max_loops:
-                state.loop_index += 1
-                for issue in remaining:
-                    add_bug(state, str(issue), str(issue))
-                # Tail-recurse: the next iteration handles these bugs
-            else:
-                state.status = "failed"
-    except Exception as e:
-        print(f"[dev_loop] Final review failed: {e}", file=sys.stderr)
-        state.status = "failed"
 
-    save_state(state)
-    return state
+            if recommendation == "retry" and state.loop_index < state.max_loops:
+                queued = _queue_acceptance_retry_todos(state, remaining)
+                if queued:
+                    print(f"[dev_loop] Queued {queued} final-review retry todo(s).")
+                    _write_todo_md(state, artifact_dir)
+                    save_state(state)
+                    continue
+
+            state.status = "failed"
+        except Exception as e:
+            print(f"[dev_loop] Final review failed: {e}", file=sys.stderr)
+            state.status = "failed"
+
+        save_state(state)
+        return state
 
 
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+def _coerce_seed_todos(seed_todos: list[dict] | list[TodoItem]) -> list[TodoItem]:
+    """Convert Codex-provided todo dictionaries to ``TodoItem`` objects."""
+    todos: list[TodoItem] = []
+    for i, raw in enumerate(seed_todos):
+        if isinstance(raw, TodoItem):
+            todos.append(raw)
+            continue
+        if not isinstance(raw, dict):
+            raise ValueError(f"seed todo #{i + 1} must be an object")
+        files = raw.get("files", [])
+        if files is None:
+            files = []
+        if not isinstance(files, list):
+            raise ValueError(f"seed todo #{i + 1} files must be a list")
+        todos.append(TodoItem(
+            id=str(raw.get("id") or f"todo-{i + 1}"),
+            title=str(raw.get("title") or f"Todo {i + 1}"),
+            description=str(raw.get("description") or ""),
+            files=[str(f) for f in files],
+            status=str(raw.get("status") or "pending"),
+        ))
+    return todos
+
 
 def _write_acceptance_md(state: LoopState, artifact_dir: Path) -> None:
     """Write ``acceptance.md``."""
@@ -632,7 +808,13 @@ def _write_todo_md(state: LoopState, artifact_dir: Path) -> None:
     """Write ``todo.md``."""
     lines = ["# Todo List\n"]
     for t in state.todos:
-        status_icon = {"pending": " ", "in_progress": "~", "done": "x", "blocked": "!"}.get(t.status, " ")
+        status_icon = {
+            "pending": " ",
+            "in_progress": "~",
+            "preview": "?",
+            "done": "x",
+            "blocked": "!",
+        }.get(t.status, " ")
         lines.append(f"- [{status_icon}] **{t.id}**: {t.title}")
         if t.description:
             lines.append(f"  {t.description}")
@@ -659,6 +841,49 @@ def _write_bugs_md(state: LoopState, artifact_dir: Path) -> None:
                 lines.append(f"- Signature: `{b.failure_signature}`")
             lines.append("")
     (artifact_dir / "bugs.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+def _queue_acceptance_retry_todos(state: LoopState, remaining_issues: list) -> int:
+    """Convert final-review retry issues into pending implementation todos."""
+    issues = remaining_issues or ["Final acceptance review requested another implementation pass."]
+    existing_pending = {
+        t.description
+        for t in state.todos
+        if t.status in ("pending", "in_progress")
+    }
+    initial_count = len(state.todos)
+    queued = 0
+
+    for issue in issues:
+        if isinstance(issue, (dict, list)):
+            issue_text = json.dumps(issue, ensure_ascii=False, sort_keys=True)
+        else:
+            issue_text = str(issue).strip()
+        if not issue_text:
+            continue
+
+        description = (
+            "Final acceptance review returned recommendation=retry. "
+            f"Address this remaining issue: {issue_text}"
+        )
+        if description in existing_pending:
+            continue
+
+        title_text = issue_text.replace("\n", " ")
+        if len(title_text) > 96:
+            title_text = title_text[:93].rstrip() + "..."
+        todo_id = f"acceptance-retry-{initial_count + queued + 1}"
+        state.todos.append(TodoItem(
+            id=todo_id,
+            title=f"Address final acceptance issue: {title_text}",
+            description=description,
+            files=[],
+            status="pending",
+        ))
+        existing_pending.add(description)
+        queued += 1
+
+    return queued
 
 
 def _implement_todos_parallel(
@@ -706,13 +931,73 @@ def _implement_todos_parallel(
     save_state(state)
 
 
+def _get_preview_patch_records(state: LoopState) -> list[PatchRecord]:
+    """Return dry-run preview patches that are ready to apply."""
+    return [
+        patch
+        for patch in state.patches
+        if (
+            not patch.applied
+            and patch.check_result == "dry_run"
+            and patch.template in ("implement_todo", "fix_open_bugs")
+        )
+    ]
+
+
+def _apply_preview_patches(state: LoopState) -> bool:
+    """Apply previously reviewed dry-run preview patches."""
+    artifact_dir = get_artifact_dir()
+    applied_any = False
+
+    for patch in _get_preview_patch_records(state):
+        patch_path = Path(patch.path)
+        print(f"[dev_loop]   Applying preview patch {patch.id}...")
+        if not patch_path.is_file():
+            add_bug(state, f"Preview patch missing: {patch.id}", str(patch_path))
+            patch.check_result = "failed"
+            _write_bugs_md(state, artifact_dir)
+            continue
+
+        ok, output = _apply_patch_check(patch_path)
+        if not ok:
+            add_bug(state, f"Preview patch validation failed: {patch.id}", output)
+            patch.check_result = "failed"
+            _write_bugs_md(state, artifact_dir)
+            continue
+
+        ok2, output2 = _apply_patch(patch_path)
+        if not ok2:
+            add_bug(state, f"Preview patch apply failed: {patch.id}", output2)
+            patch.check_result = "failed"
+            _write_bugs_md(state, artifact_dir)
+            continue
+
+        patch.applied = True
+        patch.check_result = "pending"
+        applied_any = True
+        if patch.todo_id:
+            mark_todo_status(state, patch.todo_id, "in_progress")
+        if patch.template == "fix_open_bugs":
+            for bug in get_open_bugs(state):
+                close_bug(state, bug.id)
+            _write_bugs_md(state, artifact_dir)
+        print(f"[dev_loop]   Applied preview patch {patch.id}")
+
+    _write_todo_md(state, artifact_dir)
+    save_state(state)
+    return applied_any
+
+
 def _review_and_apply(state: LoopState, context: str, model: str,
-                      reasoning_effort: str | None = None) -> None:
+                      reasoning_effort: str | None = None,
+                      apply_changes: bool = True) -> None:
     """Review candidate patches and apply those that pass review."""
     artifact_dir = get_artifact_dir()
 
     for todo in state.todos:
         if todo.status not in ("in_progress",):
+            continue
+        if any(p.todo_id == todo.id and p.applied for p in state.patches):
             continue
 
         patch_path = artifact_dir / f"patch_{todo.id}_{state.loop_index}.diff"
@@ -767,6 +1052,22 @@ def _review_and_apply(state: LoopState, context: str, model: str,
             _write_bugs_md(state, artifact_dir)
             continue
 
+        if not apply_changes:
+            print(f"[dev_loop]   Dry-run approved {todo.id}; patch not applied.")
+            record_patch(
+                state,
+                patch_id=f"patch-{todo.id}-{state.loop_index}",
+                path=str(patch_path),
+                template="implement_todo",
+                todo_id=todo.id,
+                file_count=patch_content.count("--- a/"),
+                line_count=len(patch_content.splitlines()),
+                applied=False,
+                check_result="dry_run",
+            )
+            mark_todo_status(state, todo.id, "preview")
+            continue
+
         # Apply patch
         print(f"[dev_loop]   Applying {todo.id}...")
         ok, output = _apply_patch(patch_path)
@@ -788,6 +1089,75 @@ def _review_and_apply(state: LoopState, context: str, model: str,
             _write_bugs_md(state, artifact_dir)
 
     save_state(state)
+
+
+def _attempt_open_bug_fix(state: LoopState, context: str, model: str,
+                          reasoning_effort: str | None = None,
+                          apply_changes: bool = True) -> bool:
+    """Generate, validate, and apply a fix patch for currently open bugs."""
+    artifact_dir = get_artifact_dir()
+    open_bugs = get_open_bugs(state)
+    if not open_bugs:
+        print("[dev_loop]   No open bugs to fix.")
+        return False
+
+    print(f"[dev_loop]   Attempting fix for {len(open_bugs)} open bugs...")
+    patch_history = "\n".join(
+        f"- {p.id}: {'applied' if p.applied else 'not applied'} ({p.file_count} files, {p.line_count} lines)"
+        for p in state.patches[-5:]  # last 5 patches
+    )
+
+    try:
+        fix_diff = fix_open_bugs(open_bugs, state.acceptance, context, patch_history, model, reasoning_effort)
+        fix_path = artifact_dir / f"fix_{state.loop_index}.diff"
+        fix_path.write_text(fix_diff, encoding="utf-8")
+
+        ok, output = _apply_patch_check(fix_path)
+        if ok:
+            if not apply_changes:
+                record_patch(
+                    state,
+                    patch_id=f"fix-{state.loop_index}",
+                    path=str(fix_path),
+                    template="fix_open_bugs",
+                    file_count=fix_diff.count("--- a/"),
+                    line_count=len(fix_diff.splitlines()),
+                    applied=False,
+                    check_result="dry_run",
+                )
+                print(f"[dev_loop]   Dry-run fix ready for loop {state.loop_index}; patch not applied.")
+                _write_bugs_md(state, artifact_dir)
+                save_state(state)
+                return True
+
+            ok2, output2 = _apply_patch(fix_path)
+            if ok2:
+                record_patch(
+                    state,
+                    patch_id=f"fix-{state.loop_index}",
+                    path=str(fix_path),
+                    template="fix_open_bugs",
+                    file_count=fix_diff.count("--- a/"),
+                    line_count=len(fix_diff.splitlines()),
+                    applied=True,
+                    check_result="pending",
+                )
+                for bug in open_bugs:
+                    close_bug(state, bug.id)
+                print(f"[dev_loop]   Fix applied for loop {state.loop_index}")
+                _write_bugs_md(state, artifact_dir)
+                save_state(state)
+                return True
+            add_bug(state, f"Fix apply failed (loop {state.loop_index})", output2)
+        else:
+            add_bug(state, f"Fix validation failed (loop {state.loop_index})", output)
+    except Exception as e:
+        print(f"[dev_loop]   Fix generation failed: {e}", file=sys.stderr)
+        add_bug(state, f"Fix generation failed (loop {state.loop_index})", str(e))
+
+    _write_bugs_md(state, artifact_dir)
+    save_state(state)
+    return False
 
 
 def _handle_check_failure(state: LoopState, check_log: str, context: str, model: str,
@@ -830,47 +1200,7 @@ def _handle_check_failure(state: LoopState, check_log: str, context: str, model:
         print("[dev_loop]   No bugs to fix, but checks failed. Manual investigation needed.")
         return
 
-    # Attempt fix
-    print(f"[dev_loop]   Attempting fix for {len(open_bugs)} open bugs...")
-    patch_history = "\n".join(
-        f"- {p.id}: {'applied' if p.applied else 'not applied'} ({p.file_count} files, {p.line_count} lines)"
-        for p in state.patches[-5:]  # last 5 patches
-    )
-
-    try:
-        fix_diff = fix_open_bugs(open_bugs, state.acceptance, context, patch_history, model, reasoning_effort)
-        fix_path = artifact_dir / f"fix_{state.loop_index}.diff"
-        fix_path.write_text(fix_diff, encoding="utf-8")
-
-        # Validate and apply fix
-        ok, output = _apply_patch_check(fix_path)
-        if ok:
-            ok2, output2 = _apply_patch(fix_path)
-            if ok2:
-                record_patch(
-                    state,
-                    patch_id=f"fix-{state.loop_index}",
-                    path=str(fix_path),
-                    template="fix_open_bugs",
-                    file_count=fix_diff.count("--- a/"),
-                    line_count=len(fix_diff.splitlines()),
-                    applied=True,
-                    check_result="pending",
-                )
-                for bug in open_bugs:
-                    close_bug(state, bug.id)
-                print(f"[dev_loop]   Fix applied for loop {state.loop_index}")
-            else:
-                add_bug(state, f"Fix apply failed (loop {state.loop_index})", output2)
-        else:
-            add_bug(state, f"Fix validation failed (loop {state.loop_index})", output)
-            _write_bugs_md(state, artifact_dir)
-    except Exception as e:
-        print(f"[dev_loop]   Fix generation failed: {e}", file=sys.stderr)
-        add_bug(state, f"Fix generation failed (loop {state.loop_index})", str(e))
-
-    _write_bugs_md(state, artifact_dir)
-    save_state(state)
+    _attempt_open_bug_fix(state, context, model, reasoning_effort)
 
 
 # ---------------------------------------------------------------------------
@@ -885,9 +1215,19 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--task", required=True, help="Path to the task description file.")
     parser.add_argument("--model", default=None, help="DeepSeek model name (default: $DEEPSEEK_MODEL or deepseek-v4-pro).")
     parser.add_argument("--context", default=None, help="Path to pre-collected context file (optional).")
+    parser.add_argument("--acceptance", default=None, help="Path to Codex-authored acceptance JSON array.")
+    parser.add_argument("--plan", default=None, help="Path to Codex-authored plan Markdown.")
+    parser.add_argument("--todos", default=None, help="Path to Codex-authored todos JSON array.")
     parser.add_argument("--output-dir", default=None, help="Override artifact directory base.")
     parser.add_argument("--max-loops", type=int, default=None, help="Max loop iterations (default: $DEEPSEEK_FORGE_MAX_LOOPS or 5).")
     parser.add_argument("--resume", action="store_true", help="Resume from existing state.json if found.")
+    parser.add_argument(
+        "--dry-run",
+        "--no-apply",
+        action="store_true",
+        default=None,
+        help="Generate, review, and validate patches without applying them or running final checks.",
+    )
     return parser
 
 
@@ -907,6 +1247,18 @@ def main(argv: list[str] | None = None) -> None:
         if ctx_path.is_file():
             context = ctx_path.read_text(encoding="utf-8", errors="replace")
 
+    seed_acceptance = None
+    seed_plan = ""
+    seed_todos = None
+    if args.acceptance:
+        seed_acceptance = json.loads(Path(args.acceptance).read_text(encoding="utf-8"))
+    if args.plan:
+        plan_path = Path(args.plan)
+        if plan_path.is_file():
+            seed_plan = plan_path.read_text(encoding="utf-8", errors="replace")
+    if args.todos:
+        seed_todos = json.loads(Path(args.todos).read_text(encoding="utf-8"))
+
     if args.output_dir:
         os.environ["DEEPSEEK_FORGE_ARTIFACT_DIR"] = args.output_dir
 
@@ -921,7 +1273,16 @@ def main(argv: list[str] | None = None) -> None:
         if state is not None:
             print(f"[dev_loop] Resuming from state: run={state.run_id}, loop={state.loop_index}")
 
-    result = run_forward_development_loop(task, context, model, state)
+    result = run_forward_development_loop(
+        task,
+        context,
+        model,
+        state,
+        dry_run=args.dry_run,
+        seed_acceptance=seed_acceptance,
+        seed_plan=seed_plan,
+        seed_todos=seed_todos,
+    )
 
     print(f"\n[dev_loop] Final status: {result.status}")
     print(f"[dev_loop] Todos: {sum(1 for t in result.todos if t.status == 'done')}/{len(result.todos)} done")

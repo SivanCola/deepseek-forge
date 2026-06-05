@@ -153,6 +153,32 @@ class TestForwardDevConvenienceFunctions(unittest.TestCase):
         self.assertFalse(tc.is_forward_development_task(""))
 
 
+class TestTextPatchTaskClassification(unittest.TestCase):
+    """Verify text and documentation tasks route to patch generation."""
+
+    def test_write_documentation_patch_task(self):
+        self.assertEqual(
+            tc.classify_task("write documentation for the new plugin workflow"),
+            "patch_task",
+        )
+
+    def test_changelog_patch_task(self):
+        self.assertEqual(
+            tc.classify_task("update the changelog and release notes"),
+            "patch_task",
+        )
+
+    def test_chinese_copywriting_patch_task(self):
+        self.assertEqual(
+            tc.classify_task("改写文本并更新 README 文档"),
+            "patch_task",
+        )
+
+    def test_text_task_helper_supported(self):
+        self.assertTrue(tc.is_patch_task("edit text in docs/overview.md"))
+        self.assertTrue(tc.is_supported_task("写文案并修改文档"))
+
+
 class TestForwardDevCLI(unittest.TestCase):
     """Verify --list-types includes forward_development_task."""
 

@@ -292,6 +292,36 @@ content at level 3
         self.assertIn("content at level 3", result)
 
 
+class TestTextPatchTemplateSelection(unittest.TestCase):
+    """Tests for text/docs task template routing."""
+
+    def test_detects_documentation_task(self):
+        self.assertTrue(dw.is_text_patch_task("Update README installation docs"))
+        self.assertTrue(dw.is_text_patch_task("改写文案并更新文档"))
+        self.assertTrue(dw.is_text_patch_task("edit release notes"))
+
+    def test_does_not_detect_plain_code_task(self):
+        self.assertFalse(dw.is_text_patch_task("implement login validation", "src/auth.py"))
+
+    def test_auto_resolves_to_text_template(self):
+        self.assertEqual(
+            dw.resolve_template_name("auto", "update README", "README.md"),
+            "implement_text_patch",
+        )
+
+    def test_auto_resolves_to_code_template(self):
+        self.assertEqual(
+            dw.resolve_template_name("auto", "fix auth bug", "src/auth.py"),
+            "implement_patch",
+        )
+
+    def test_explicit_template_is_preserved(self):
+        self.assertEqual(
+            dw.resolve_template_name("fix_tests", "update README", "README.md"),
+            "fix_tests",
+        )
+
+
 # ============================================================================
 #  3  extract_diff
 # ============================================================================
@@ -992,6 +1022,42 @@ class TestMain(unittest.TestCase):
         mock_mkdir.assert_called_once()
         stdout = mock_stdout.getvalue()
         self.assertIn("Patch written to output.diff", stdout)
+
+    def test_auto_template_uses_text_patch_prompt_for_docs(self):
+        api_response = {
+            "choices": [{"message": {"content": _VALID_DIFF.strip()}}],
+        }
+        response_bytes = json.dumps(api_response).encode("utf-8")
+
+        read_side_effect = [
+            "# Task\nUpdate README onboarding text.",
+            "# Context\nREADME.md contents here.",
+            _make_template_for_name("implement_text_patch", "TEXT TEMPLATE"),
+        ]
+
+        with patch("os.environ.get", return_value="sk-test-key"):
+            with patch("pathlib.Path.read_text", side_effect=read_side_effect):
+                with patch("pathlib.Path.mkdir"):
+                    with patch("pathlib.Path.write_text"):
+                        with patch("urllib.request.urlopen") as mock_urlopen:
+                            mock_resp = MagicMock()
+                            mock_resp.read.return_value = response_bytes
+                            mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+                            with patch("sys.stdout", new_callable=io.StringIO):
+                                dw.main(["--model", "deepseek-v4-pro",
+                                         "--task", "task.md",
+                                         "--context", "context.md",
+                                         "--output", "output.diff",
+                                         "--template", "auto",
+                                         "--endpoint", "https://api.deepseek.com/chat/completions",
+                                         "--api-key-env", "DEEPSEEK_API_KEY",
+                                         "--temperature", "0.2",
+                                         "--timeout", "120"])
+
+        req = mock_urlopen.call_args[0][0]
+        req_body = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(req_body["messages"][0]["content"], "TEXT TEMPLATE")
 
     # ------------------------------------------------------------------
     #  8d  HTTP error

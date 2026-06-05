@@ -70,12 +70,14 @@ class TestCreateState(unittest.TestCase):
             thread_id="thread-42",
             acceptance=["criteria 1", "criteria 2"],
             plan="# My Plan",
+            plan_source="codex_seeded",
             todos=[TodoItem(id="todo-1", title="First todo", description="Do it", files=["a.py"])],
         )
         self.assertEqual(s.run_id, "test-run-1")
         self.assertEqual(s.thread_id, "thread-42")
         self.assertEqual(s.acceptance, ["criteria 1", "criteria 2"])
         self.assertEqual(s.plan, "# My Plan")
+        self.assertEqual(s.plan_source, "codex_seeded")
         self.assertEqual(len(s.todos), 1)
 
 
@@ -116,8 +118,23 @@ class TestStateSerialisation(unittest.TestCase):
         self.assertEqual(loaded.run_id, s.run_id)
         self.assertEqual(loaded.thread_id, s.thread_id)
         self.assertEqual(loaded.acceptance, s.acceptance)
+        self.assertEqual(loaded.plan_source, "unknown")
         self.assertEqual(len(loaded.todos), 1)
         self.assertEqual(loaded.todos[0].id, "todo-1")
+
+    def test_round_trip_preserves_plan_source(self):
+        s = create_state(
+            acceptance=["Works"],
+            plan="Codex plan",
+            plan_source="codex_seeded",
+            todos=[TodoItem(id="todo-1", title="T1")],
+        )
+        path = save_state(s)
+
+        loaded = load_state(path)
+
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.plan_source, "codex_seeded")
 
     def test_round_trip_with_bugs(self):
         s = create_state()

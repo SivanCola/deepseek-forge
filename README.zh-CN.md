@@ -9,9 +9,9 @@ Codex 负责计划和验证。DeepSeek 返回 unified diff。最终控制权仍�
 <a href="./README.md">English</a> · <strong>简体中文</strong>
 
 ![plugin](https://img.shields.io/badge/codex-plugin-24292f)
-![version](https://img.shields.io/badge/version-v0.2.0-blue)
+![version](https://img.shields.io/badge/version-v0.3.0-blue)
 ![python](https://img.shields.io/badge/python-%3E%3D3.11-3776ab)
-![tests](https://img.shields.io/badge/tests-479%20passing-2ea44f)
+![tests](https://img.shields.io/badge/tests-551%20passing-2ea44f)
 ![license](https://img.shields.io/badge/license-MIT-6f42c1)
 
 </div>
@@ -89,6 +89,7 @@ Codex 会收集上下文、让 DeepSeek 生成 patch、校验并审查 patch、�
 - `用 DeepSeek 修复这些测试失败`
 - `让 DeepSeek review 这个 patch`
 - `DeepSeek 只生成 patch，Codex 负责审查、应用和测试`
+- `让 DeepSeek 修改文档 / README / changelog / 文案，Codex 审查并应用`
 
 ## 配置
 
@@ -102,11 +103,17 @@ Codex 会收集上下文、让 DeepSeek 生成 patch、校验并审查 patch、�
 | `DEEPSEEK_ENABLE_1M_CONTEXT` | 否 | `true` | 启用更大的上下文收集。设为 `false` 可降低成本和延迟。 |
 | `DEEPSEEK_FORGE_HOME` | 否 | 已安装插件中的 `skills/deepseek-forge` | deepseek-forge 的 skill 根目录，也就是包含 `SKILL.md` 和 `references/prompt_templates.md` 的目录。 |
 | `DEEPSEEK_FORGE_SESSION_ID` | 否 | 无 | 可选的单次对话命名空间，用于默认产物路径。 |
-| `DEEPSEEK_FORGE_ARTIFACT_DIR` | 否 | `/tmp/deepseek-forge-{pid}/` 或 `/tmp/deepseek-forge-{session}-{pid}/` | 运行时产物目录，包括 patch、日志和上下文文件。设置为 `.deepseek-forge` 可把产物保留在目标仓库中。 |
+| `DEEPSEEK_FORGE_ARTIFACT_DIR` | 否 | `/tmp/deepseek-forge/` | 运行时产物基础目录；会自动追加 repo/thread/run 隔离子目录。设置为 `.deepseek-forge` 可把产物保留在目标仓库中。 |
 | `DEEPSEEK_FORGE_LOCK_PATH` | 否 | `.git/deepseek-forge.lock` | apply/check 等操作使用的仓库级锁目录。 |
 | `DEEPSEEK_FORGE_DISABLE_REPO_LOCK` | 否 | 未设置 | 只有明确确认安全时，才设为 `1` 绕过仓库锁。 |
+| `DEEPSEEK_FORGE_DRY_RUN` | 否 | 未设置 | 为 truthy 时，正向开发循环只生成、审查和校验 patch，不应用到工作区。 |
 
 启用 1M 上下文时，默认收集上限为 200 个文件、500,000 字节。关闭后默认上限为 80 个文件、120,000 字节。
+
+Codex App 的 MCP 配置会显式转交公开 DeepSeek 环境变量：
+`DEEPSEEK_API_KEY`、`DEEPSEEK_MODEL`、`DEEPSEEK_REASONING_EFFORT`、
+`DEEPSEEK_ENABLE_1M_CONTEXT`。可选变量为空时会回退到上表默认值，不会让
+MCP server 因空字符串配置失败。
 
 ## 执行流程
 
@@ -119,6 +126,10 @@ Codex 会收集上下文、让 DeepSeek 生成 patch、校验并审查 patch、�
 6. Codex 安全地应用结果：patch 或分支命令。
 7. Codex 运行检查。
 8. 如果检查失败，Codex 把脱敏日志发给 DeepSeek 生成修复 patch。
+9. 如果 Codex 或 DeepSeek review 已记录 open bugs，且没有 pending todos，
+   Codex 会先调用 `fix_open_bugs` 生成修复 patch，再继续检查。
+10. 如果最终验收建议 `retry`，Codex 会把剩余问题排成新的 pending todos，
+   再进入下一轮实施，直到验收通过或达到最大循环次数。
 ```
 
 DeepSeek 不执行命令、不编辑文件、不应用 patch、不提交代码。它只返回文本 diff。
@@ -236,10 +247,16 @@ echo '.deepseek-forge/' >> .git/info/exclude
 | 文件 | 用途 |
 |---|---|
 | `plan.md` | Codex 生成的实现计划。 |
+| `acceptance.md` | 正向开发的人类可读验收标准。 |
+| `todo.md` | 正向开发 todo 列表和状态。 |
+| `seed_acceptance.json` / `seed_plan.md` / `seed_todos.json` | 传给 `deepseek.forward_development_loop` 的 Codex-authored seed plan 文件。 |
+| `bugs.md` | 正向开发 open bugs，由 Codex / 检查结果写入。 |
+| `state.json` | 正向开发机器可读状态。 |
 | `repo_context.md` | 发送给 DeepSeek 的上下文。 |
 | `patch.diff` | 主 patch。 |
-| `fix.patch.diff` | 检查失败后生成的修复 patch。 |
-| `check.log` | 测试、lint、typecheck 输出。 |
+| `patch_{todo_id}_{loop}.diff` | 正向开发的 per-todo patch。 |
+| `fix.patch.diff` / `fix_{loop}.diff` | 检查失败后生成的修复 patch。 |
+| `check.log` / `check_{loop}.log` | 测试、lint、typecheck 输出。 |
 
 ## 可选：手动调试
 
@@ -260,10 +277,41 @@ python3 ${DEEPSEEK_FORGE_HOME}/scripts/deepseek_worker.py \
   --context .deepseek-forge/repo_context.md \
   --output .deepseek-forge/patch.diff
 
+python3 ${DEEPSEEK_FORGE_HOME}/scripts/dev_loop.py \
+  --task task.md \
+  --model deepseek-v4-pro \
+  --dry-run
+
+# 使用 Codex 已写好的验收标准、计划和 todo，跳过 DeepSeek 任务展开
+python3 ${DEEPSEEK_FORGE_HOME}/scripts/dev_loop.py \
+  --task task.md \
+  --acceptance codex_acceptance.json \
+  --plan codex_plan.md \
+  --todos codex_todos.json \
+  --model deepseek-v4-pro \
+  --dry-run
+
 python3 ${DEEPSEEK_FORGE_HOME}/scripts/apply_patch_safe.py --patch .deepseek-forge/patch.diff --check
 python3 ${DEEPSEEK_FORGE_HOME}/scripts/apply_patch_safe.py --patch .deepseek-forge/patch.diff --apply
 bash ${DEEPSEEK_FORGE_HOME}/scripts/run_checks.sh
 ```
+
+MCP 调用方应保存 `deepseek.forward_development_loop` 返回的 `artifact_dir`。
+后续传回同一个 `artifact_dir` 并设置 `resume=true`，即可继续同一个 run。
+也可以同时传稳定的 `artifact_base`、`thread_id` 和 `run_id`。
+返回结果包含 `summary` 和顶层 `next_action`，Codex 可以据此决定下一步是
+review preview patches、记录 review bugs、resume bug fixing，还是完成任务。
+返回结果也包含 `resume_arguments` 和 `apply_arguments`，Codex 可以直接传回
+`deepseek.forward_development_loop` 继续同一个 run。
+使用 `dry_run=false` resume 时，循环会应用已经通过审查的 preview patch，
+然后运行项目检查和最终验收；不会要求 DeepSeek 重新生成同一份实现。
+
+如果 Codex 审查 preview patch 或最终结果时发现 bug，调用
+`deepseek.record_review_bugs` 并传入同一个 `artifact_dir`。该工具会把 open
+bugs 追加到 `state.json` 并更新 `bugs.md`；随后 resume
+`deepseek.forward_development_loop`，让 DeepSeek 在 Codex 控制下生成修复
+patch。该工具也会返回 `resume_arguments` 和 `apply_arguments`，方便 Codex
+继续同一个 run，而不用手动重组 locator 参数。
 
 如果是在 deepseek-forge 仓库内部开发或调试，请使用插件包内的 skill 脚本路径：
 
@@ -299,10 +347,20 @@ bash plugins/deepseek-forge/skills/deepseek-forge/scripts/run_checks.sh
 | 工具 | 用途 |
 |---|---|
 | `deepseek.plan` | 生成实现计划。 |
-| `deepseek.implement` | 生成 patch。 |
+| `deepseek.implement` | 生成代码或文本 patch。`template=auto` 会为文档/文本任务选择 `implement_text_patch`。 |
 | `deepseek.fix_tests` | 根据失败日志生成修复 patch。 |
-| `deepseek.review_patch` | 审查 patch。 |
+| `deepseek.review_patch` | 审查代码或文本 patch。`template=auto` 会为文档/文本 patch 选择 `review_text_patch`。 |
 | `deepseek.explain_patch` | 解释 patch。 |
+| `deepseek.expand_plan` | 把任务展开成验收标准、计划和 todos。 |
+| `deepseek.implement_todo` | 为单个 todo 生成代码或文本 patch，默认使用 `template=auto`。 |
+| `deepseek.review_candidate_patch` | 审查候选代码或文本 patch，默认使用 `template=auto`。 |
+| `deepseek.write_tests_for_todo` | 为 todo 生成测试 patch。 |
+| `deepseek.fix_open_bugs` | 为 open bugs 生成修复 patch。 |
+| `deepseek.final_acceptance_review` | 按验收标准做最终评估。 |
+| `deepseek.forward_development_loop` | 启动本地 Codex-regulated 开发循环。可接收 Codex 编写的 acceptance/plan/todos，默认 dry-run preview，并返回 state/artifact 路径、`summary.next_action`、`resume_arguments` 和 `apply_arguments`；传回返回的 `artifact_dir` + `resume=true` 可继续同一个 run。 |
+| `deepseek.health_check` | 执行本地插件可用性预检；不调用 DeepSeek API，也不会暴露密钥。 |
+| `deepseek.loop_status` | 按 `artifact_dir` 或 `artifact_base` + `thread_id` + `run_id` 只读查询 loop `state.json`，不会运行 DeepSeek。 |
+| `deepseek.record_review_bugs` | 把 Codex review findings 追加到 loop `state.json` 和 `bugs.md`，并返回可复用的 resume/apply 参数，方便 resume 后让 DeepSeek 生成修复 patch。 |
 
 ## 验证本仓库
 
@@ -325,7 +383,7 @@ CODEX_HOME="$tmp_home" scripts/reinstall-local-plugin.sh
 rm -rf "$tmp_home"
 ```
 
-当前本地结果：`479 tests, 0 failures`。
+当前本地结果：`551 tests, 0 failures`。
 
 ## License
 

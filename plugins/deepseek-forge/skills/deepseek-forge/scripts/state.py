@@ -36,7 +36,7 @@ class TodoItem:
     title: str
     description: str = ""
     files: list[str] = field(default_factory=list)
-    status: str = "pending"  # pending | in_progress | done | blocked
+    status: str = "pending"  # pending | in_progress | preview | done | blocked
 
 
 @dataclass
@@ -84,9 +84,10 @@ class LoopState:
     patches: list[PatchRecord] = field(default_factory=list)
     check_results: list[CheckResult] = field(default_factory=list)
     failure_signatures: list[str] = field(default_factory=list)
-    status: str = "initialized"  # initialized | planning | implementing | reviewing | fixing | verifying | done | failed
+    status: str = "initialized"  # initialized | planning | implementing | reviewing | fixing | verifying | preview_ready | done | failed
     acceptance: list[str] = field(default_factory=list)
     plan: str = ""
+    plan_source: str = "unknown"  # codex_seeded | deepseek_expand_plan | resumed | unknown
     max_loops: int = 5
     max_parallel_agents: int = 3
 
@@ -136,6 +137,7 @@ def create_state(
     thread_id: str = "",
     acceptance: list[str] | None = None,
     plan: str = "",
+    plan_source: str = "unknown",
     todos: list[TodoItem] | None = None,
 ) -> LoopState:
     """Create a fresh ``LoopState`` with the current repo/environment metadata."""
@@ -148,6 +150,7 @@ def create_state(
         base_sha=_get_base_sha(),
         acceptance=acceptance or [],
         plan=plan,
+        plan_source=plan_source,
         todos=todos or [],
         max_loops=get_max_loops(),
         max_parallel_agents=get_max_parallel_agents(),
@@ -172,6 +175,7 @@ def _state_to_dict(state: LoopState) -> dict[str, Any]:
         "max_parallel_agents": state.max_parallel_agents,
         "acceptance": state.acceptance,
         "plan": state.plan,
+        "plan_source": state.plan_source,
         "todos": [asdict(t) for t in state.todos],
         "open_bugs": [asdict(b) for b in state.open_bugs],
         "patches": [asdict(p) for p in state.patches],
@@ -202,6 +206,7 @@ def _dict_to_state(d: dict[str, Any]) -> LoopState:
         status=d.get("status", "initialized"),
         acceptance=d.get("acceptance", []),
         plan=d.get("plan", ""),
+        plan_source=d.get("plan_source", "unknown"),
         max_loops=d.get("max_loops", 5),
         max_parallel_agents=d.get("max_parallel_agents", 3),
     )

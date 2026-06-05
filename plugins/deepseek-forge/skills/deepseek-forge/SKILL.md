@@ -47,6 +47,8 @@ Activate this skill when the user:
 
 - Asks Codex to implement code using DeepSeek
 - Wants to generate a patch with DeepSeek
+- Wants DeepSeek to edit docs, README files, changelogs, release notes,
+  Markdown files, or other repository text files
 - Needs to fix test failures with DeepSeek assistance
 - Asks for a patch review from DeepSeek
 - Needs to split or restructure PR branches (shared head, stacked branches)
@@ -129,7 +131,7 @@ Follow these steps in order. Do not skip safety steps.
 
 2. **Collect repository context.** Run `scripts/collect_context.py` to gather relevant source files, project configs, and git state into a single Markdown file. This prevents sending irrelevant or oversized files to DeepSeek.
 
-3. **Generate the patch.** Run `scripts/deepseek_worker.py` with the `implement_patch` template. DeepSeek receives the task, plan, and repository context, and must produce a unified diff.
+3. **Generate the patch.** Run `scripts/deepseek_worker.py` with the `implement_patch` template for code tasks or `implement_text_patch` for docs/text tasks. `--template auto` may be used to choose between them. DeepSeek receives the task, plan, and repository context, and must produce a unified diff.
 
 **3a. Validate mandatory fields.** After the patch is generated, verify all four
 mandatory output dimensions are present. See [Mandatory Output Fields](#mandatory-output-fields).
@@ -186,8 +188,9 @@ Tasks with keywords like "forward development", "build from scratch",
 acceptance.md → plan.md → todo.md → implement → review → bugs.md → fix → verify
 ```
 
-1. **Expand plan.** DeepSeek reads the task and generates acceptance criteria,
-   an implementation plan, and a todo list (`expand_plan` template).
+1. **Seed or expand plan.** Prefer Codex-authored acceptance criteria, plan,
+   and todos. When those are unavailable, DeepSeek reads the task and generates
+   them as a fallback (`expand_plan` template).
 
 2. **Implement todos.** DeepSeek generates patches for pending todo items in
    parallel (up to `DEEPSEEK_FORGE_MAX_PARALLEL_AGENTS`, default 3).
@@ -195,25 +198,45 @@ acceptance.md → plan.md → todo.md → implement → review → bugs.md → f
 3. **Review.** Each candidate patch is reviewed by DeepSeek
    (`review_candidate_patch` template). Unsafe or incorrect patches are rejected
    and recorded as bugs.
+   Documentation/text patches use `review_text_patch`, which checks factual
+   accuracy, Markdown safety, links, commands, tone, and mirrored-doc consistency.
 
 4. **Apply.** Codex applies approved patches via `apply_patch_safe.py --check`
    then `--apply`.
+   In dry-run mode (`--dry-run`, `--no-apply`, or `DEEPSEEK_FORGE_DRY_RUN=1`),
+   Codex stops after patch generation, review, and `--check`; patches are
+   recorded as preview artifacts and are not applied.
 
 5. **Check.** Codex runs project checks. Failures are recorded in `bugs.md` and
    `state.json`.
 
 6. **Fix.** DeepSeek generates a fix patch for all open bugs
    (`fix_open_bugs` template). Codex validates, applies, and re-checks.
+   If open bugs already exist from Codex or DeepSeek review and no pending
+   todos remain, Codex runs this fixer before the next check.
 
 7. **Verify.** DeepSeek performs a final acceptance review
    (`final_acceptance_review` template), checking the full diff and check log
    against acceptance criteria.
+
+8. **Retry acceptance gaps.** If final review returns `recommendation="retry"`,
+   Codex converts each remaining issue into a new pending todo and runs another
+   implementation/review/check pass until acceptance succeeds or loop guards stop.
 
 ### Anti-Oscillation Guards
 
 - **Max loops:** Default 5 (`DEEPSEEK_FORGE_MAX_LOOPS`).
 - **Failure signature dedup:** Same failure 2× in a row stops the loop.
 - **Patch size limit:** >8 files or >500 lines stops and requests todo split.
+- **Dry-run preview:** `--dry-run` / `--no-apply` records approved,
+  `apply_patch_safe.py --check`-clean patches without mutating the worktree.
+- **Apply preview:** resuming the same run with `dry_run=false` applies the
+  already-reviewed preview patches, then runs checks and final acceptance. Do
+  not regenerate the same implementation merely to leave preview mode.
+- **Known bug fixing:** Open review bugs are sent to `fix_open_bugs` even when
+  no pending todo remains.
+- **Acceptance retry:** Final-review `retry` issues become pending todos; they
+  are not just logged and abandoned.
 
 ### Manual Commands
 
@@ -223,11 +246,59 @@ python3 ${DEEPSEEK_FORGE_HOME}/scripts/dev_loop.py \
   --task task.md \
   --model deepseek-v4-pro
 
+# Run from a Codex-authored plan without DeepSeek task expansion
+python3 ${DEEPSEEK_FORGE_HOME}/scripts/dev_loop.py \
+  --task task.md \
+  --acceptance codex_acceptance.json \
+  --plan codex_plan.md \
+  --todos codex_todos.json \
+  --model deepseek-v4-pro
+
+# Preview generated patches without applying them
+python3 ${DEEPSEEK_FORGE_HOME}/scripts/dev_loop.py \
+  --task task.md \
+  --model deepseek-v4-pro \
+  --dry-run
+
 # Resume from a saved state
 python3 ${DEEPSEEK_FORGE_HOME}/scripts/dev_loop.py \
   --task task.md \
   --resume
 ```
+
+MCP callers may use `deepseek.forward_development_loop` to launch the same
+local loop from Codex App. That tool defaults to dry-run preview so plugin use
+can inspect generated patches and `state.json` before mutating the workspace;
+pass `dry_run=false` only when the user explicitly wants Codex to apply
+approved patches and run checks. To keep Codex responsible for planning, pass
+`acceptance`, `plan`, and `todos`; the tool writes seed files and skips
+DeepSeek `expand_plan`. The result includes `summary` and top-level
+`next_action`; Codex should use that signal to choose between reviewing
+preview patches, recording review bugs, resuming the loop, or completing.
+The result also includes `resume_arguments` and `apply_arguments`; reuse those
+objects when continuing the same run instead of reconstructing locator
+arguments by hand.
+
+For resumable MCP loops, preserve the returned `artifact_dir`. Pass that exact
+directory back with `resume=true` to continue the same run. If Codex wants to
+choose the location up front, provide a stable `artifact_base`, `thread_id`,
+and `run_id`.
+
+Use `deepseek.loop_status` when Codex needs to inspect a saved run without
+calling DeepSeek or running the loop. It reads `state.json`, summarizes todo
+counts, open bug count, patches, checks, and returns a suggested next action.
+
+Use `deepseek.record_review_bugs` when Codex review finds a bug in a preview
+patch or final result. Pass the same `artifact_dir`; the tool appends open bugs
+to `state.json`, updates `bugs.md`, and returns a next action that should be to
+resume `deepseek.forward_development_loop` so DeepSeek generates a fix patch.
+It also returns `resume_arguments` and `apply_arguments`; reuse them for the
+next loop call.
+
+Use `deepseek.health_check` after installation or when a DeepSeek tool fails
+before generation. It verifies local env, script paths, template availability,
+and artifact writeability without calling the DeepSeek API or exposing secret
+values.
 
 ### Artifact Isolation
 
@@ -263,6 +334,10 @@ playing a different sub-role:
 | `reviewer` | `review_candidate_patch` | JSON review |
 | `tester` | `write_tests_for_todo` | Unified diff |
 | `fixer` | `fix_open_bugs` | Unified diff |
+| `mcp-orchestrator` | `forward_development_loop` | State/artifact summary plus next action |
+| `diagnostic` | `health_check` | Local readiness report |
+| `status-reader` | `loop_status` | Read-only loop state summary |
+| `review-bug-recorder` | `record_review_bugs` | State/artifact summary |
 
 ### State JSON Schema
 
@@ -278,6 +353,7 @@ playing a different sub-role:
   "status": "implementing",
   "acceptance": ["..."],
   "plan": "...",
+  "plan_source": "codex_seeded",
   "todos": [
     {"id": "todo-1", "title": "...", "description": "...", "files": [...], "status": "done"}
   ],
@@ -315,6 +391,9 @@ These constraints are non-negotiable and apply to every interaction:
 - **Codex is the sole executor.** Only Codex applies patches, runs commands, modifies the repository, and commits.
 - **All patches MUST pass `apply_patch_safe.py --check` before any application.** No exceptions.
 - **No git commit happens automatically.** Codex makes the final decision on whether and when to commit.
+- **Dry-run preview is non-mutating.** When dry-run is enabled, do not run
+  `apply_patch_safe.py --apply`, project checks, or final acceptance review.
+  Report the patch paths and leave the state as `preview_ready`.
 - **Concurrent write operations are locked.** `apply_patch_safe.py --apply` and `run_checks.sh` acquire the repository lock (`.git/deepseek-forge.lock` by default). If the lock is held, stop and tell the user another session is active instead of bypassing it.
 
 ## Concurrent Sessions
@@ -438,7 +517,7 @@ Read these files when the situation demands deeper context:
 
 - **`references/workflow.md`**: Detailed workflow steps, examples, and edge case handling. Read when the standard workflow needs clarification or when debugging unexpected behavior.
 
-- **`references/prompt_templates.md`**: The exact prompt templates sent to DeepSeek (`implement_patch`, `fix_tests`, `review_patch`, `expand_plan`, `implement_todo`, `review_candidate_patch`, `write_tests_for_todo`, `fix_open_bugs`, `final_acceptance_review`). Read when tweaking template behavior or troubleshooting DeepSeek output quality.
+- **`references/prompt_templates.md`**: The exact prompt templates sent to DeepSeek (`implement_patch`, `implement_text_patch`, `fix_tests`, `review_patch`, `review_text_patch`, `expand_plan`, `implement_todo`, `review_candidate_patch`, `write_tests_for_todo`, `fix_open_bugs`, `final_acceptance_review`). Read when tweaking template behavior or troubleshooting DeepSeek output quality.
 
 - **`references/llm_markdown_rendering.md`**: Chat Markdown, inline/fenced code, LaTeX/KaTeX compatibility, renderer fallback, performance, and golden-test guidance. Read when a task touches message rendering or model-output formatting.
 

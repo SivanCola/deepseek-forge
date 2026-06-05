@@ -30,6 +30,16 @@ from tools.final_acceptance_review import (
     handle_final_acceptance_review,
     FINAL_ACCEPTANCE_REVIEW_SCHEMA,
 )
+from tools.forward_development_loop import (
+    handle_forward_development_loop,
+    FORWARD_DEVELOPMENT_LOOP_SCHEMA,
+)
+from tools.health_check import handle_health_check, HEALTH_CHECK_SCHEMA
+from tools.loop_status import handle_loop_status, LOOP_STATUS_SCHEMA
+from tools.record_review_bugs import (
+    handle_record_review_bugs,
+    RECORD_REVIEW_BUGS_SCHEMA,
+)
 
 TOOLS = {
     "deepseek.plan": {"handler": handle_plan, "schema": PLAN_SCHEMA},
@@ -67,11 +77,27 @@ TOOLS = {
         "handler": handle_final_acceptance_review,
         "schema": FINAL_ACCEPTANCE_REVIEW_SCHEMA,
     },
+    "deepseek.forward_development_loop": {
+        "handler": handle_forward_development_loop,
+        "schema": FORWARD_DEVELOPMENT_LOOP_SCHEMA,
+    },
+    "deepseek.health_check": {
+        "handler": handle_health_check,
+        "schema": HEALTH_CHECK_SCHEMA,
+    },
+    "deepseek.loop_status": {
+        "handler": handle_loop_status,
+        "schema": LOOP_STATUS_SCHEMA,
+    },
+    "deepseek.record_review_bugs": {
+        "handler": handle_record_review_bugs,
+        "schema": RECORD_REVIEW_BUGS_SCHEMA,
+    },
 }
 
 SERVER_INFO = {
     "name": "deepseek-forge-mcp",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "protocolVersion": "2024-11-05",
 }
 

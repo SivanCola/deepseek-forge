@@ -1,9 +1,11 @@
 """Tool: deepseek.implement — Generate implementation patch via DeepSeek API."""
 
+import re
+
 from . import config
 
 IMPLEMENT_SCHEMA = {
-    "description": "Generate a unified diff patch implementing requested changes using DeepSeek",
+    "description": "Generate a code or text unified diff patch implementing requested changes using DeepSeek",
     "inputSchema": {
         "type": "object",
         "properties": {
@@ -23,10 +25,48 @@ IMPLEMENT_SCHEMA = {
                 "type": "string",
                 "description": "Path to write the patch file. Defaults to the deepseek-forge artifact directory.",
             },
+            "template": {
+                "type": "string",
+                "description": "Template name: implement_patch, implement_text_patch, or auto.",
+                "enum": ["implement_patch", "implement_text_patch", "auto"],
+            },
         },
         "required": ["task", "context"],
     },
 }
+
+
+def _is_text_patch_task(task: str, context: str = "") -> bool:
+    combined = f"{task}\n{context}".lower()
+    patterns = [
+        r"\bdocs?\b",
+        r"\bdocumentation\b",
+        r"\breadme\b",
+        r"\bchangelog\b",
+        r"\brelease notes?\b",
+        r"\bcopywriting\b",
+        r"\brewrite text\b",
+        r"\bedit text\b",
+        r"\bdraft text\b",
+        r"\bmarkdown file\b",
+        r"\.md\b",
+        r"\.mdx\b",
+        r"\.txt\b",
+        r"\.rst\b",
+        r"文档",
+        r"文案",
+        r"文本",
+        r"发布说明",
+    ]
+    return any(re.search(pattern, combined) for pattern in patterns)
+
+
+def _resolve_template(template_name: str, task: str, context: str = "") -> str:
+    if template_name != "auto":
+        return template_name
+    if _is_text_patch_task(task, context):
+        return "implement_text_patch"
+    return "implement_patch"
 
 
 def handle_implement(arguments: dict) -> dict:
@@ -35,8 +75,9 @@ def handle_implement(arguments: dict) -> dict:
     context = arguments["context"]
     plan = arguments.get("plan", "")
     output_path = arguments.get("output") or config.get_artifact_path("patch.diff")
+    template_name = _resolve_template(arguments.get("template", "auto"), task, context)
 
-    system_prompt = config.read_template("implement_patch")
+    system_prompt = config.read_template(template_name)
 
     user_content = f"# Task\n\n{task}\n\n# Repository Context\n\n{context}"
     if plan:
@@ -65,5 +106,6 @@ def handle_implement(arguments: dict) -> dict:
         "patch_path": output_path,
         "patch_size": len(diff_text),
         "lines": lines,
+        "template": template_name,
         "warnings": [],
     }

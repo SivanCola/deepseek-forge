@@ -196,6 +196,32 @@ class TestRepoLock(unittest.TestCase):
             self.assertFalse(lock_path.exists())
 
 
+class TestDryRunConfig(unittest.TestCase):
+    """Tests for dry-run environment parsing."""
+
+    def setUp(self) -> None:
+        self._saved = os.environ.get("DEEPSEEK_FORGE_DRY_RUN")
+        os.environ.pop("DEEPSEEK_FORGE_DRY_RUN", None)
+
+    def tearDown(self) -> None:
+        if self._saved is not None:
+            os.environ["DEEPSEEK_FORGE_DRY_RUN"] = self._saved
+        else:
+            os.environ.pop("DEEPSEEK_FORGE_DRY_RUN", None)
+
+    def test_dry_run_disabled_by_default(self) -> None:
+        self.assertFalse(forge_config.is_dry_run_enabled())
+
+    def test_dry_run_truthy_values(self) -> None:
+        for value in ("1", "true", "yes", "on"):
+            os.environ["DEEPSEEK_FORGE_DRY_RUN"] = value
+            self.assertTrue(forge_config.is_dry_run_enabled())
+
+    def test_dry_run_falsey_value(self) -> None:
+        os.environ["DEEPSEEK_FORGE_DRY_RUN"] = "false"
+        self.assertFalse(forge_config.is_dry_run_enabled())
+
+
 class TestIntegrationImport(unittest.TestCase):
     """Integration: verify that scripts can import and use forge_config."""
 

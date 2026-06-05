@@ -154,6 +154,21 @@ _CATEGORY_KEYWORDS: dict[str, list[tuple[str, int]]] = {
         ("upgrade", 2),
         ("add test", 3),
         ("write test", 3),
+        ("write documentation", 3),
+        ("edit documentation", 3),
+        ("update documentation", 3),
+        ("write docs", 3),
+        ("edit docs", 3),
+        ("update docs", 3),
+        ("readme", 3),
+        ("changelog", 3),
+        ("release notes", 3),
+        ("copywriting", 3),
+        ("rewrite text", 3),
+        ("edit text", 3),
+        ("draft text", 3),
+        ("text task", 3),
+        ("markdown file", 3),
         # Chinese
         ("实现", 2),
         ("修复", 2),
@@ -177,6 +192,16 @@ _CATEGORY_KEYWORDS: dict[str, list[tuple[str, int]]] = {
         ("公式渲染", 4),
         ("行内代码", 3),
         ("代码块", 3),
+        ("写文档", 3),
+        ("撰写文档", 3),
+        ("修改文档", 3),
+        ("更新文档", 3),
+        ("文档", 2),
+        ("文案", 3),
+        ("改写文本", 3),
+        ("编辑文本", 3),
+        ("文本任务", 3),
+        ("发布说明", 3),
     ],
 }
 
@@ -197,8 +222,8 @@ _TASK_TYPE_DESCRIPTIONS: dict[str, str] = {
         "implementation, review, bug fixing, and verification."
     ),
     "patch_task": (
-        "Code patch generation — task requires implementing or modifying source "
-        "code and producing a unified diff patch."
+        "Code or text patch generation — task requires implementing or "
+        "modifying source/text files and producing a unified diff patch."
     ),
     "patch_review_task": (
         "Patch review — task requires inspecting, auditing, or reviewing an "

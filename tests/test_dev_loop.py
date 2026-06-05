@@ -38,6 +38,7 @@ from state import (
     close_bug,
     mark_todo_status,
     all_todos_done,
+    record_patch,
 )
 
 
@@ -267,6 +268,47 @@ class TestDevLoopStateLifecycle(unittest.TestCase):
         self.assertEqual(pending[1].id, "todo-1")
         self.assertEqual(pending[2].id, "todo-2")
 
+    def test_implement_todo_uses_text_template_for_docs(self):
+        """Documentation todos should use the text-editing prompt template."""
+        from dev_loop import implement_todo
+
+        todo = TodoItem(
+            id="todo-docs",
+            title="Update README onboarding text",
+            description="Rewrite the setup section for clarity",
+            files=["README.md"],
+        )
+        with patch("dev_loop._read_template", return_value="template body") as mock_read, \
+             patch("dev_loop._call_deepseek", return_value=MOCK_IMPLEMENT_DIFF):
+            implement_todo(todo, ["README explains setup"], "# Context")
+
+        mock_read.assert_called_once_with("implement_text_patch")
+
+    def test_review_candidate_patch_uses_text_template_for_docs(self):
+        """Documentation candidate patches should use the text-review prompt template."""
+        from dev_loop import review_candidate_patch
+
+        todo = TodoItem(
+            id="todo-docs",
+            title="Update README onboarding text",
+            description="Rewrite the setup section for clarity",
+            files=["README.md"],
+        )
+        patch_text = (
+            "--- a/README.md\n"
+            "+++ b/README.md\n"
+            "@@ -1,2 +1,2 @@\n"
+            " # Title\n"
+            "-old text\n"
+            "+new text\n"
+        )
+        with patch("dev_loop._read_template", return_value="template body") as mock_read, \
+             patch("dev_loop._call_deepseek", return_value='{"approved": true, "findings": [], "summary": "ok"}'):
+            result = review_candidate_patch(todo, ["README explains setup"], patch_text, "# Context")
+
+        mock_read.assert_called_once_with("review_text_patch")
+        self.assertTrue(result["approved"])
+
 
 class TestDevLoopIntegration(unittest.TestCase):
     """Integration tests with mocked DeepSeek calls."""
@@ -351,6 +393,7 @@ class TestDevLoopIntegration(unittest.TestCase):
 
         self.assertEqual(result.status, "done")
         self.assertEqual(len(result.todos), 2)
+        self.assertEqual(result.plan_source, "deepseek_expand_plan")
         self.assertTrue(all_todos_done(result))
 
     @patch("dev_loop.expand_plan")
@@ -378,6 +421,360 @@ class TestDevLoopIntegration(unittest.TestCase):
 
         # Should have completed after one fix cycle
         self.assertIn(result.status, ("done", "verifying"))
+
+    @patch("dev_loop.expand_plan")
+    def test_final_acceptance_retry_queues_todo_and_continues(self, mock_expand):
+        """Final review retry should become a new todo and run another implementation pass."""
+        from dev_loop import run_forward_development_loop
+
+        mock_expand.return_value = {
+            **MOCK_EXPAND_PLAN_RESPONSE,
+            "todos": [MOCK_EXPAND_PLAN_RESPONSE["todos"][0]],
+        }
+        retry_review = {
+            "accepted": False,
+            "criteria_results": [],
+            "check_summary": {"tests_passed": True, "lint_passed": True, "typecheck_passed": True, "notes": ""},
+            "remaining_issues": ["Document the validation behavior in README.md"],
+            "recommendation": "retry",
+        }
+
+        with patch("dev_loop.implement_todo", return_value=MOCK_IMPLEMENT_DIFF) as mock_implement, \
+             patch("dev_loop.review_candidate_patch", return_value=MOCK_REVIEW_APPROVED), \
+             patch("dev_loop._apply_patch_check", return_value=(True, "")), \
+             patch("dev_loop._apply_patch", return_value=(True, "")), \
+             patch("dev_loop._run_checks", return_value=(True, "All tests pass")), \
+             patch("dev_loop._get_diff_since_base", return_value="mock diff"), \
+             patch("dev_loop.final_acceptance_review", side_effect=[retry_review, MOCK_FINAL_REVIEW]) as mock_final:
+            result = run_forward_development_loop("Add email validation")
+
+        self.assertEqual(result.status, "done")
+        self.assertEqual(mock_final.call_count, 2)
+        self.assertEqual(mock_implement.call_count, 2)
+        self.assertEqual(len(result.todos), 2)
+        self.assertTrue(any(t.id.startswith("acceptance-retry-") for t in result.todos))
+        self.assertTrue(all_todos_done(result))
+
+    @patch("dev_loop.expand_plan")
+    def test_resume_existing_state_does_not_expand_plan(self, mock_expand):
+        """A resumed state with acceptance and todos should not discard its current plan."""
+        from dev_loop import run_forward_development_loop
+
+        state = create_state(
+            acceptance=["Existing criterion"],
+            plan="Existing plan",
+            todos=[TodoItem(id="todo-1", title="Already done", status="done")],
+        )
+
+        with patch("dev_loop._get_diff_since_base", return_value="mock diff"), \
+             patch("dev_loop.final_acceptance_review", return_value=MOCK_FINAL_REVIEW):
+            result = run_forward_development_loop("Resume task", state=state)
+
+        mock_expand.assert_not_called()
+        self.assertEqual(result.status, "done")
+        self.assertEqual(result.acceptance, ["Existing criterion"])
+        self.assertEqual(result.plan, "Existing plan")
+
+    @patch("dev_loop.expand_plan")
+    def test_resume_done_state_returns_without_deepseek_calls(self, mock_expand):
+        """A completed resumed run should be a no-op instead of re-reviewing."""
+        from dev_loop import run_forward_development_loop
+
+        state = create_state(
+            acceptance=["Existing criterion"],
+            plan="Existing plan",
+            todos=[TodoItem(id="todo-1", title="Already done", status="done")],
+        )
+        state.status = "done"
+
+        with patch("dev_loop.implement_todo") as mock_implement, \
+             patch("dev_loop.fix_open_bugs") as mock_fix, \
+             patch("dev_loop._run_checks") as mock_checks, \
+             patch("dev_loop.final_acceptance_review") as mock_final_review:
+            result = run_forward_development_loop("Resume task", state=state)
+
+        mock_expand.assert_not_called()
+        mock_implement.assert_not_called()
+        mock_fix.assert_not_called()
+        mock_checks.assert_not_called()
+        mock_final_review.assert_not_called()
+        self.assertEqual(result.status, "done")
+
+    @patch("dev_loop.expand_plan")
+    def test_codex_seeded_plan_skips_deepseek_expansion(self, mock_expand):
+        """Codex-authored acceptance/todos should seed the loop without expand_plan."""
+        from dev_loop import run_forward_development_loop
+
+        with patch("dev_loop.implement_todo", return_value=MOCK_IMPLEMENT_DIFF), \
+             patch("dev_loop.review_candidate_patch", return_value=MOCK_REVIEW_APPROVED), \
+             patch("dev_loop._apply_patch_check", return_value=(True, "")), \
+             patch("dev_loop._apply_patch", return_value=(True, "")), \
+             patch("dev_loop._run_checks", return_value=(True, "All tests pass")), \
+             patch("dev_loop._get_diff_since_base", return_value="mock diff"), \
+             patch("dev_loop.final_acceptance_review", return_value=MOCK_FINAL_REVIEW):
+            result = run_forward_development_loop(
+                "Add email validation",
+                seed_acceptance=["Email validation is implemented"],
+                seed_plan="Codex plan: update validation helper and tests.",
+                seed_todos=[{
+                    "id": "codex-todo-1",
+                    "title": "Implement validation helper",
+                    "description": "Add the helper planned by Codex.",
+                    "files": ["src/validation.py"],
+                }],
+            )
+
+        mock_expand.assert_not_called()
+        self.assertEqual(result.status, "done")
+        self.assertEqual(result.acceptance, ["Email validation is implemented"])
+        self.assertEqual(result.plan_source, "codex_seeded")
+        self.assertEqual(result.todos[0].id, "codex-todo-1")
+        self.assertIn("Codex plan", result.plan)
+
+    @patch("dev_loop.expand_plan")
+    def test_open_bugs_without_pending_todos_are_fixed_before_checks(self, mock_expand):
+        """Known review bugs should go straight to the fixer even without pending todos."""
+        from dev_loop import run_forward_development_loop
+
+        state = create_state(
+            acceptance=["Existing criterion"],
+            plan="Existing plan",
+            todos=[TodoItem(id="todo-1", title="Already done", status="done")],
+        )
+        add_bug(state, "Review bug", "Codex review found a missing README update")
+
+        with patch("dev_loop.implement_todo") as mock_implement, \
+             patch("dev_loop.fix_open_bugs", return_value=MOCK_FIX_DIFF) as mock_fix, \
+             patch("dev_loop._apply_patch_check", return_value=(True, "")), \
+             patch("dev_loop._apply_patch", return_value=(True, "")), \
+             patch("dev_loop._run_checks", return_value=(True, "All tests pass")) as mock_checks, \
+             patch("dev_loop._get_diff_since_base", return_value="mock diff"), \
+             patch("dev_loop.final_acceptance_review", return_value=MOCK_FINAL_REVIEW):
+            result = run_forward_development_loop("Resume task", state=state)
+
+        mock_expand.assert_not_called()
+        mock_implement.assert_not_called()
+        mock_fix.assert_called_once()
+        mock_checks.assert_called_once()
+        self.assertEqual(result.status, "done")
+        self.assertEqual(len(get_open_bugs(result)), 0)
+
+    @patch("dev_loop.expand_plan")
+    def test_dry_run_records_preview_without_applying_or_checking(self, mock_expand):
+        """Dry-run should generate and validate patches without applying them."""
+        from dev_loop import run_forward_development_loop
+
+        mock_expand.return_value = {
+            **MOCK_EXPAND_PLAN_RESPONSE,
+            "todos": [MOCK_EXPAND_PLAN_RESPONSE["todos"][0]],
+        }
+
+        with patch("dev_loop.implement_todo", return_value=MOCK_IMPLEMENT_DIFF), \
+             patch("dev_loop.review_candidate_patch", return_value=MOCK_REVIEW_APPROVED), \
+             patch("dev_loop._apply_patch_check", return_value=(True, "CHECK PASSED")) as mock_check, \
+             patch("dev_loop._apply_patch") as mock_apply, \
+             patch("dev_loop._run_checks") as mock_run_checks, \
+             patch("dev_loop.final_acceptance_review") as mock_final_review:
+            result = run_forward_development_loop("Add email validation", dry_run=True)
+
+        mock_check.assert_called_once()
+        mock_apply.assert_not_called()
+        mock_run_checks.assert_not_called()
+        mock_final_review.assert_not_called()
+        self.assertEqual(result.status, "preview_ready")
+        self.assertEqual(result.todos[0].status, "preview")
+        self.assertEqual(len(result.patches), 1)
+        self.assertFalse(result.patches[0].applied)
+        self.assertEqual(result.patches[0].check_result, "dry_run")
+
+    @patch("dev_loop.expand_plan")
+    def test_dry_run_open_bug_fix_records_preview_without_closing_bug(self, mock_expand):
+        """Dry-run fixer should prepare a fix patch without applying or closing bugs."""
+        from dev_loop import run_forward_development_loop
+
+        state = create_state(
+            acceptance=["Existing criterion"],
+            plan="Existing plan",
+            todos=[TodoItem(id="todo-1", title="Already done", status="done")],
+        )
+        add_bug(state, "Review bug", "Codex review found a missing README update")
+
+        with patch("dev_loop.fix_open_bugs", return_value=MOCK_FIX_DIFF) as mock_fix, \
+             patch("dev_loop._apply_patch_check", return_value=(True, "CHECK PASSED")) as mock_check, \
+             patch("dev_loop._apply_patch") as mock_apply, \
+             patch("dev_loop._run_checks") as mock_run_checks, \
+             patch("dev_loop.final_acceptance_review") as mock_final_review:
+            result = run_forward_development_loop("Resume task", state=state, dry_run=True)
+
+        mock_expand.assert_not_called()
+        mock_fix.assert_called_once()
+        mock_check.assert_called_once()
+        mock_apply.assert_not_called()
+        mock_run_checks.assert_not_called()
+        mock_final_review.assert_not_called()
+        self.assertEqual(result.status, "preview_ready")
+        self.assertEqual(len(get_open_bugs(result)), 1)
+        self.assertEqual(len(result.patches), 1)
+        self.assertFalse(result.patches[0].applied)
+        self.assertEqual(result.patches[0].check_result, "dry_run")
+
+    @patch("dev_loop.expand_plan")
+    def test_apply_mode_applies_preview_todo_patch_without_regenerating(self, mock_expand):
+        """Apply mode should apply an existing dry-run preview patch and run checks."""
+        from dev_loop import run_forward_development_loop
+        from forge_config import get_artifact_dir
+
+        state = create_state(
+            acceptance=["Existing criterion"],
+            plan="Existing plan",
+            todos=[TodoItem(id="todo-1", title="Previewed todo", status="preview")],
+        )
+        artifact_dir = get_artifact_dir()
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        patch_path = artifact_dir / "patch_todo-1_1.diff"
+        patch_path.write_text(MOCK_IMPLEMENT_DIFF, encoding="utf-8")
+        record_patch(
+            state,
+            patch_id="patch-todo-1-1",
+            path=str(patch_path),
+            template="implement_todo",
+            todo_id="todo-1",
+            applied=False,
+            check_result="dry_run",
+        )
+
+        with patch("dev_loop.implement_todo") as mock_implement, \
+             patch("dev_loop.review_candidate_patch") as mock_review, \
+             patch("dev_loop._apply_patch_check", return_value=(True, "CHECK PASSED")) as mock_check, \
+             patch("dev_loop._apply_patch", return_value=(True, "APPLIED")) as mock_apply, \
+             patch("dev_loop._run_checks", return_value=(True, "All tests pass")) as mock_run_checks, \
+             patch("dev_loop._get_diff_since_base", return_value="mock diff"), \
+             patch("dev_loop.final_acceptance_review", return_value=MOCK_FINAL_REVIEW):
+            result = run_forward_development_loop("Apply preview", state=state, dry_run=False)
+
+        mock_expand.assert_not_called()
+        mock_implement.assert_not_called()
+        mock_review.assert_not_called()
+        mock_check.assert_called_once()
+        mock_apply.assert_called_once()
+        mock_run_checks.assert_called_once()
+        self.assertEqual(result.status, "done")
+        self.assertEqual(result.todos[0].status, "done")
+        self.assertTrue(result.patches[0].applied)
+        self.assertEqual(result.patches[0].check_result, "pending")
+
+    @patch("dev_loop.expand_plan")
+    def test_apply_mode_preview_validation_failure_waits_for_bug_fix(self, mock_expand):
+        """Failed preview apply validation should not proceed to checks or acceptance."""
+        from dev_loop import run_forward_development_loop
+        from forge_config import get_artifact_dir
+
+        state = create_state(
+            acceptance=["Existing criterion"],
+            plan="Existing plan",
+            todos=[TodoItem(id="todo-1", title="Previewed todo", status="preview")],
+        )
+        state.max_loops = 1
+        artifact_dir = get_artifact_dir()
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        patch_path = artifact_dir / "patch_todo-1_1.diff"
+        patch_path.write_text(MOCK_IMPLEMENT_DIFF, encoding="utf-8")
+        record_patch(
+            state,
+            patch_id="patch-todo-1-1",
+            path=str(patch_path),
+            template="implement_todo",
+            todo_id="todo-1",
+            applied=False,
+            check_result="dry_run",
+        )
+
+        with patch("dev_loop.implement_todo") as mock_implement, \
+             patch("dev_loop.review_candidate_patch") as mock_review, \
+             patch("dev_loop.fix_open_bugs", side_effect=RuntimeError("no api")) as mock_fix, \
+             patch("dev_loop._apply_patch_check", return_value=(False, "CHECK FAILED")) as mock_check, \
+             patch("dev_loop._apply_patch") as mock_apply, \
+             patch("dev_loop._run_checks") as mock_run_checks, \
+             patch("dev_loop.final_acceptance_review") as mock_final_review:
+            result = run_forward_development_loop("Apply preview", state=state, dry_run=False)
+
+        mock_expand.assert_not_called()
+        mock_implement.assert_not_called()
+        mock_review.assert_not_called()
+        mock_fix.assert_called_once()
+        mock_check.assert_called_once()
+        mock_apply.assert_not_called()
+        mock_run_checks.assert_not_called()
+        mock_final_review.assert_not_called()
+        self.assertEqual(result.status, "failed")
+        self.assertGreater(len(get_open_bugs(result)), 0)
+        self.assertFalse(result.patches[0].applied)
+        self.assertEqual(result.patches[0].check_result, "failed")
+
+    @patch("dev_loop.expand_plan")
+    def test_apply_mode_applies_preview_bug_fix_without_regenerating(self, mock_expand):
+        """Apply mode should apply an existing dry-run bug fix patch and close bugs."""
+        from dev_loop import run_forward_development_loop
+        from forge_config import get_artifact_dir
+
+        state = create_state(
+            acceptance=["Existing criterion"],
+            plan="Existing plan",
+            todos=[TodoItem(id="todo-1", title="Already done", status="done")],
+        )
+        add_bug(state, "Review bug", "Codex review found a missing README update")
+        artifact_dir = get_artifact_dir()
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        patch_path = artifact_dir / "fix_1.diff"
+        patch_path.write_text(MOCK_FIX_DIFF, encoding="utf-8")
+        record_patch(
+            state,
+            patch_id="fix-1",
+            path=str(patch_path),
+            template="fix_open_bugs",
+            applied=False,
+            check_result="dry_run",
+        )
+
+        with patch("dev_loop.fix_open_bugs") as mock_fix, \
+             patch("dev_loop._apply_patch_check", return_value=(True, "CHECK PASSED")) as mock_check, \
+             patch("dev_loop._apply_patch", return_value=(True, "APPLIED")) as mock_apply, \
+             patch("dev_loop._run_checks", return_value=(True, "All tests pass")) as mock_run_checks, \
+             patch("dev_loop._get_diff_since_base", return_value="mock diff"), \
+             patch("dev_loop.final_acceptance_review", return_value=MOCK_FINAL_REVIEW):
+            result = run_forward_development_loop("Apply bug fix preview", state=state, dry_run=False)
+
+        mock_expand.assert_not_called()
+        mock_fix.assert_not_called()
+        mock_check.assert_called_once()
+        mock_apply.assert_called_once()
+        mock_run_checks.assert_called_once()
+        self.assertEqual(result.status, "done")
+        self.assertEqual(len(get_open_bugs(result)), 0)
+        self.assertTrue(result.patches[0].applied)
+        self.assertEqual(result.patches[0].check_result, "pending")
+
+    def test_cli_dry_run_default_allows_env_fallback(self):
+        from dev_loop import _build_parser
+
+        parser = _build_parser()
+
+        default_args = parser.parse_args(["--task", "task.md"])
+        dry_run_args = parser.parse_args(["--task", "task.md", "--dry-run"])
+        no_apply_args = parser.parse_args(["--task", "task.md", "--no-apply"])
+        seeded_args = parser.parse_args([
+            "--task", "task.md",
+            "--acceptance", "acceptance.json",
+            "--plan", "plan.md",
+            "--todos", "todos.json",
+        ])
+
+        self.assertIsNone(default_args.dry_run)
+        self.assertTrue(dry_run_args.dry_run)
+        self.assertTrue(no_apply_args.dry_run)
+        self.assertEqual(seeded_args.acceptance, "acceptance.json")
+        self.assertEqual(seeded_args.plan, "plan.md")
+        self.assertEqual(seeded_args.todos, "todos.json")
 
 
 if __name__ == "__main__":

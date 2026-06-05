@@ -33,6 +33,9 @@ Reads environment variables for portability:
   loop artifacts into ``.deepseek-forge/`` inside the repository.  Default
   ``"false"``.
 
+- ``DEEPSEEK_FORGE_DRY_RUN`` — when truthy, forward-development loops generate,
+  review, and validate patches but do not apply them.
+
 - ``CODEX_THREAD_ID`` — set by Codex to isolate concurrent conversations.
   Used as a subdirectory component in the artifact path.
 
@@ -276,6 +279,12 @@ def get_max_parallel_agents() -> int:
         return max(1, min(n, 8))
     except ValueError:
         return 3
+
+
+def is_dry_run_enabled() -> bool:
+    """Return True when forward dev should validate patches without applying."""
+    val = os.environ.get("DEEPSEEK_FORGE_DRY_RUN", "").strip().lower()
+    return val in ("1", "true", "yes", "on")
 
 
 # ---------------------------------------------------------------------------

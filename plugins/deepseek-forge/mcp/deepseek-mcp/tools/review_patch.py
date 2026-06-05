@@ -1,11 +1,12 @@
 """Tools: deepseek.review_patch and deepseek.explain_patch via DeepSeek API."""
 
 import json
+import re
 
 from . import config
 
 REVIEW_SCHEMA = {
-    "description": "Review a patch for correctness, safety, and completeness",
+    "description": "Review a code or text patch for correctness, safety, and completeness",
     "inputSchema": {
         "type": "object",
         "properties": {
@@ -16,6 +17,11 @@ REVIEW_SCHEMA = {
             "patch": {
                 "type": "string",
                 "description": "The unified diff patch content to review",
+            },
+            "template": {
+                "type": "string",
+                "description": "Template name: review_patch, review_text_patch, or auto.",
+                "enum": ["review_patch", "review_text_patch", "auto"],
             },
         },
         "required": ["task", "patch"],
@@ -61,12 +67,46 @@ def _parse_json_response(raw: str) -> dict:
     return json.loads(text)
 
 
+def _is_text_patch(task: str, patch: str) -> bool:
+    combined = f"{task}\n{patch}".lower()
+    patterns = [
+        r"\bdocs?\b",
+        r"\bdocumentation\b",
+        r"\breadme\b",
+        r"\bchangelog\b",
+        r"\brelease notes?\b",
+        r"\bcopywriting\b",
+        r"\brewrite text\b",
+        r"\bedit text\b",
+        r"\bdraft text\b",
+        r"\bmarkdown file\b",
+        r"\.md\b",
+        r"\.mdx\b",
+        r"\.txt\b",
+        r"\.rst\b",
+        r"文档",
+        r"文案",
+        r"文本",
+        r"发布说明",
+    ]
+    return any(re.search(pattern, combined) for pattern in patterns)
+
+
+def _resolve_template(template_name: str, task: str, patch: str) -> str:
+    if template_name != "auto":
+        return template_name
+    if _is_text_patch(task, patch):
+        return "review_text_patch"
+    return "review_patch"
+
+
 def handle_review_patch(arguments: dict) -> dict:
     cfg = config.get_config()
     task = arguments["task"]
     patch = arguments["patch"]
+    template_name = _resolve_template(arguments.get("template", "auto"), task, patch)
 
-    system_prompt = config.read_template("review_patch")
+    system_prompt = config.read_template(template_name)
 
     messages = [
         {"role": "system", "content": system_prompt},
@@ -79,7 +119,9 @@ def handle_review_patch(arguments: dict) -> dict:
     raw_response = config.call_api(
         cfg["endpoint"], cfg["api_key"], request_body, cfg["timeout"]
     )
-    return _parse_json_response(raw_response)
+    result = _parse_json_response(raw_response)
+    result.setdefault("template", template_name)
+    return result
 
 
 def handle_explain_patch(arguments: dict) -> dict:

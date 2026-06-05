@@ -65,8 +65,22 @@ class TestConfigReading(unittest.TestCase):
         cfg = config.get_config()
         self.assertEqual(cfg["model"], "deepseek-chat")
 
+    def test_blank_model_uses_default(self):
+        os.environ["DEEPSEEK_API_KEY"] = "sk-test"
+        os.environ["DEEPSEEK_MODEL"] = "   "
+        config = self._import_config()
+        cfg = config.get_config()
+        self.assertEqual(cfg["model"], "deepseek-v4-pro")
+
     def test_reasoning_effort_default_max(self):
         os.environ["DEEPSEEK_API_KEY"] = "sk-test"
+        config = self._import_config()
+        cfg = config.get_config()
+        self.assertEqual(cfg["reasoning_effort"], "max")
+
+    def test_blank_reasoning_effort_uses_default(self):
+        os.environ["DEEPSEEK_API_KEY"] = "sk-test"
+        os.environ["DEEPSEEK_REASONING_EFFORT"] = ""
         config = self._import_config()
         cfg = config.get_config()
         self.assertEqual(cfg["reasoning_effort"], "max")
@@ -110,6 +124,13 @@ class TestConfigReading(unittest.TestCase):
 
     def test_enable_1m_context_default_true(self):
         os.environ["DEEPSEEK_API_KEY"] = "sk-test"
+        config = self._import_config()
+        cfg = config.get_config()
+        self.assertTrue(cfg["enable_1m_context"])
+
+    def test_blank_enable_1m_context_uses_default_true(self):
+        os.environ["DEEPSEEK_API_KEY"] = "sk-test"
+        os.environ["DEEPSEEK_ENABLE_1M_CONTEXT"] = ""
         config = self._import_config()
         cfg = config.get_config()
         self.assertTrue(cfg["enable_1m_context"])

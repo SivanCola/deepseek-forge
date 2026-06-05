@@ -110,7 +110,10 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--template",
         default="implement_patch",
-        help="Name of the template to use from references/prompt_templates.md",
+        help=(
+            "Name of the template to use from references/prompt_templates.md. "
+            "Use 'auto' to select implement_text_patch for docs/text tasks."
+        ),
     )
     parser.add_argument(
         "--endpoint",
@@ -192,6 +195,41 @@ def read_template(template_path: str, template_name: str) -> str:
         end = len(content)
 
     return content[start:end].strip()
+
+
+def is_text_patch_task(task_text: str, context_text: str = "") -> bool:
+    """Return True when the task appears to edit repository text/docs files."""
+    combined = f"{task_text}\n{context_text}".lower()
+    keyword_patterns = [
+        r"\bdocs?\b",
+        r"\bdocumentation\b",
+        r"\breadme\b",
+        r"\bchangelog\b",
+        r"\brelease notes?\b",
+        r"\bcopywriting\b",
+        r"\brewrite text\b",
+        r"\bedit text\b",
+        r"\bdraft text\b",
+        r"\bmarkdown file\b",
+        r"\.md\b",
+        r"\.mdx\b",
+        r"\.txt\b",
+        r"\.rst\b",
+        r"文档",
+        r"文案",
+        r"文本",
+        r"发布说明",
+    ]
+    return any(re.search(pattern, combined) for pattern in keyword_patterns)
+
+
+def resolve_template_name(template_name: str, task_text: str, context_text: str = "") -> str:
+    """Resolve ``auto`` template selection for code vs text patch tasks."""
+    if template_name != "auto":
+        return template_name
+    if is_text_patch_task(task_text, context_text):
+        return "implement_text_patch"
+    return "implement_patch"
 
 
 # ---------------------------------------------------------------------------
@@ -588,16 +626,25 @@ def main(argv: list[str] | None = None) -> None:
         )
         sys.exit(1)
 
-    # --- 2. Read template ------------------------------------------------
-    try:
-        template = read_template(str(_TEMPLATE_PATH), args.template)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
-
-    # --- 3. Read task and context files ----------------------------------
-    task_content = Path(args.task).read_text(encoding="utf-8", errors="replace")
-    context_content = Path(args.context).read_text(encoding="utf-8", errors="replace")
+    # --- 2. Read template and task/context files -------------------------
+    if args.template == "auto":
+        task_content = Path(args.task).read_text(encoding="utf-8", errors="replace")
+        context_content = Path(args.context).read_text(encoding="utf-8", errors="replace")
+        resolved_template = resolve_template_name(args.template, task_content, context_content)
+        try:
+            template = read_template(str(_TEMPLATE_PATH), resolved_template)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        resolved_template = args.template
+        try:
+            template = read_template(str(_TEMPLATE_PATH), resolved_template)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        task_content = Path(args.task).read_text(encoding="utf-8", errors="replace")
+        context_content = Path(args.context).read_text(encoding="utf-8", errors="replace")
 
     user_parts: list[str] = [task_content, context_content]
 
@@ -671,7 +718,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(1)
 
     # --- 8.5 Validate output completeness ------------------------------
-    completeness_warnings = _validate_output_completeness(patch, args.template)
+    completeness_warnings = _validate_output_completeness(patch, resolved_template)
     for w in completeness_warnings:
         print(f"[deepseek-forge] WARNING: {w}", file=sys.stderr)
 

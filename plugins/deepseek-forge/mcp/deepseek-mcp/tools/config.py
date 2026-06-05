@@ -292,6 +292,26 @@ def _model_supports_reasoning(model: str) -> bool:
     return any(pattern in model for pattern in _REASONING_MODEL_PATTERNS)
 
 
+def _env_str(name: str, default: str) -> str:
+    """Return a stripped env var, treating unset or blank values as default."""
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    value = value.strip()
+    return value if value else default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    """Return a boolean env var, treating unset or blank values as default."""
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    value = value.strip().lower()
+    if not value:
+        return default
+    return value in ("true", "1", "yes", "on")
+
+
 def get_config():
     """Return resolved configuration from environment variables.
 
@@ -310,13 +330,12 @@ def get_config():
     if not api_key:
         raise RuntimeError("DEEPSEEK_API_KEY environment variable is not set")
 
-    model = os.environ.get("DEEPSEEK_MODEL", "deepseek-v4-pro")
+    model = _env_str("DEEPSEEK_MODEL", "deepseek-v4-pro")
 
-    raw_effort = os.environ.get("DEEPSEEK_REASONING_EFFORT", "max")
+    raw_effort = _env_str("DEEPSEEK_REASONING_EFFORT", "max")
     reasoning_effort = _normalize_reasoning_effort(raw_effort)
 
-    enable_1m_str = os.environ.get("DEEPSEEK_ENABLE_1M_CONTEXT", "true")
-    enable_1m = enable_1m_str.lower() in ("true", "1")
+    enable_1m = _env_bool("DEEPSEEK_ENABLE_1M_CONTEXT", True)
 
     return {
         "api_key": api_key,
