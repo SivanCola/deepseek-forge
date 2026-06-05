@@ -319,17 +319,48 @@ Check the patch for each of the following. Report any issues you find.
 - Are there hardcoded secrets, tokens, or credentials?
 - Does the patch introduce shell command execution (subprocess, os.system)?
 - Are file paths properly validated?
+- For local file serving, webview asset handlers, attachment preview, or media
+  preview changes: are paths confined to the intended workspace/root before a
+  URL or token is issued?
+- Are generated media URLs opaque enough to avoid leaking absolute filesystem
+  paths? Are tokens bounded by expiry, eviction, or explicit revocation?
+- Are browser-visible filenames and response headers escaped using structured
+  APIs rather than string concatenation?
+- For large binary previews, does the design avoid base64/JSON IPC when a
+  streamed URL or range-capable handler is expected?
 
 ### 5. Safety
 - Does the patch attempt to delete files? (must be flagged)
 - Does the patch change file permissions?
 - Does the patch include any shell commands or git operations?
 - Are there any changes to configuration files that could break the build?
+- If a patch changes PR creation, release notes, or GitHub automation docs, does
+  it avoid shell-sensitive quoting patterns that corrupt Markdown backticks?
 
 ### 6. Scope
 - Does the patch change files unrelated to the plan?
 - Are there unnecessary refactors or cleanups mixed in?
 - Is there "scope creep" — changes beyond what the plan requested?
+- If a symbol such as `dataUrl`, `attachment`, or `preview` appears in multiple
+  workflows, did the patch identify the owning workflow before renaming or
+  deleting it?
+
+### 7. Rendering and Model Output Compatibility
+- If the patch changes chat Markdown rendering, does it operate at an AST,
+  token, or component boundary instead of rewriting the entire raw message?
+- Are code spans, fenced code, shell commands, paths, URLs, currency, SQL, JSON,
+  JavaScript, and Go snippets preserved as literal code when they are not math?
+- Is math normalization limited to confirmed math source?
+- Does LaTeX-to-renderer normalization handle text-like commands such as
+  `\text{...}` with bare `#`, `%`, `&`, `_`, `$`, `^`, and `~` without
+  double-escaping?
+- Does single-dollar math detection avoid false positives such as `$5`,
+  `$10.50`, `$PATH`, and URLs?
+- Do math render failures fall back without breaking the surrounding message?
+- Are golden tests added for delimiters, normalization, inline classification,
+  fenced-code classification, and invalid-renderer fallback?
+- Does the patch avoid introducing unbounded parsing or rendering work for long
+  messages and large fenced blocks?
 
 ---
 

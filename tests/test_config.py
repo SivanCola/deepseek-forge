@@ -30,6 +30,7 @@ class TestConfigReading(unittest.TestCase):
             "DEEPSEEK_ENABLE_1M_CONTEXT",
             "DEEPSEEK_FORGE_ARTIFACT_DIR",
             "DEEPSEEK_FORGE_SESSION_ID",
+            "CODEX_THREAD_ID",
         ):
             self._saved[var] = os.environ.get(var)
             os.environ.pop(var, None)

@@ -51,6 +51,7 @@ Activate this skill when the user:
 - Asks for a patch review from DeepSeek
 - Needs to split or restructure PR branches (shared head, stacked branches)
 - Wants to generate a branch split plan for multiple PRs
+- Needs to fix chat, Markdown, LaTeX, KaTeX, inline-code, or fenced-code rendering
 - Says "use deepseek" or "delegate to deepseek"
 
 ---
@@ -358,6 +359,77 @@ During review, verify:
 - [ ] No obvious bugs, type errors, or missing edge cases
 - [ ] **Mandatory fields present:** Affected PRs/files, verification commands, risk points, rollback plan
 
+### Specialized Review: Desktop / WebView / Media Preview Changes
+
+When a patch touches desktop webviews, asset servers, file preview, attachment
+handling, or local media paths, Codex must perform an additional review before
+commit or PR creation:
+
+- Prefer controlled local URLs or streamed handlers for large media. Avoid
+  moving large binary payloads through JSON IPC or base64 unless the file is
+  intentionally small, such as clipboard image paste previews.
+- Keep similar-looking data paths separate. For example, workspace file preview
+  media URLs are not the same feature as Composer clipboard `dataUrl` handling.
+  Do not remove a `dataUrl` reference until the owning workflow is identified.
+- Verify path confinement and token design: generated URLs must not expose
+  absolute paths, must resolve only to files already validated inside the active
+  workspace, and must expire or be bounded by an eviction policy.
+- Escape every browser-visible filename and header value. Check URL path
+  escaping and `Content-Disposition` formatting for spaces, quotes, and
+  non-ASCII names.
+- Require protocol-level tests for `GET`, `HEAD`, invalid tokens, wrong methods,
+  missing files, and range requests when PDF/video/large-file viewers are in
+  scope.
+- If a full test suite fails on an unrelated flaky test, re-run the specific
+  target and record the exact full-suite failure in the final report or PR body
+  instead of hiding it.
+
+### Specialized Review: LLM Markdown / Math Rendering Changes
+
+When a patch touches chat message Markdown, inline code, fenced code, math,
+LaTeX, KaTeX, syntax highlighting, or streaming message rendering, Codex must
+load `references/llm_markdown_rendering.md` and verify:
+
+- Markdown delimiter handling happens at an AST/token boundary where possible,
+  not through broad raw-string rewrites across the entire message.
+- Math normalization runs only on confirmed math source. Code spans, code
+  fences, shell commands, paths, URLs, currency, and prose remain literal.
+- Inline and fenced code classifiers preserve real code while rendering only
+  conservative math-like model artifacts as math.
+- LaTeX-to-renderer compatibility is covered, especially bare `#`, `%`, `&`,
+  `_`, `$`, `^`, and `~` inside text-like commands such as `\text{...}`.
+- Render failures are non-fatal and expose raw source or copy affordances.
+- Performance stays bounded for long messages and large fenced blocks.
+- Golden tests cover delimiters, normalization, inline classifier, single-dollar
+  gating, fenced-code classification, fallback behavior, and at least one
+  complex mixed Markdown case.
+
+## Delivery and PR Hygiene
+
+For tasks where the user asks to push or open a PR, Codex owns the complete
+delivery loop after the final review:
+
+- Create or switch to a task branch with the `codex/` prefix unless the user
+  requested a different branch name.
+- If the active worktree has unrelated user changes, publish from a clean
+  temporary worktree based on the intended base branch and carry over only the
+  verified task commit.
+- Stage only files that belong to the task. Use `git diff --cached --stat` and
+  `git diff --cached --check` before committing.
+- Run the narrow verification commands that prove the changed behavior. Run the
+  broader suite when feasible; if it fails for an unrelated reason, capture the
+  exact failure and run the relevant isolated test.
+- Push to the official remote first when the user asks for an official PR. If
+  permission is denied, push to the fork and create the PR against the official
+  base branch.
+- If the base moved, verify the final PR commit on the latest base and preserve
+  current-base behavior found during conflict resolution.
+- Write PR bodies through a file or stdin (`--body-file`) when they contain
+  Markdown backticks, shell snippets, or command output. Do not pass long
+  Markdown bodies through a double-quoted shell argument.
+- After PR creation, read the PR back with `gh pr view --json title,body,url`
+  and correct malformed bodies immediately.
+
 ---
 
 ## Reference Documents
@@ -367,6 +439,8 @@ Read these files when the situation demands deeper context:
 - **`references/workflow.md`**: Detailed workflow steps, examples, and edge case handling. Read when the standard workflow needs clarification or when debugging unexpected behavior.
 
 - **`references/prompt_templates.md`**: The exact prompt templates sent to DeepSeek (`implement_patch`, `fix_tests`, `review_patch`, `expand_plan`, `implement_todo`, `review_candidate_patch`, `write_tests_for_todo`, `fix_open_bugs`, `final_acceptance_review`). Read when tweaking template behavior or troubleshooting DeepSeek output quality.
+
+- **`references/llm_markdown_rendering.md`**: Chat Markdown, inline/fenced code, LaTeX/KaTeX compatibility, renderer fallback, performance, and golden-test guidance. Read when a task touches message rendering or model-output formatting.
 
 ---
 

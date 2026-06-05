@@ -264,6 +264,197 @@ These rules are hard constraints. Violating any of them invalidates the orchestr
 
 ---
 
+## Rendering Workflow: LLM Markdown, Code, and Math
+
+Use this workflow when the task touches chat Markdown, model-output rendering,
+inline code, fenced code, LaTeX, KaTeX, or syntax highlighting. Also read
+`references/llm_markdown_rendering.md`.
+
+### 1. Classify the Renderer Boundary
+
+Before asking DeepSeek for a patch, identify the current rendering boundary:
+
+- Raw message string preprocessing
+- Markdown AST plugin or token transform
+- mdast-to-HAST / React component mapping
+- Inline code component
+- Fenced code component
+- Math renderer component
+- Streaming interim renderer vs completed-message renderer
+
+Prefer the narrowest boundary that matches the bug. For example, a KaTeX
+compatibility issue inside confirmed math should be fixed in math
+normalization, not by rewriting every `#` or `$` in the whole message.
+
+### 2. Preserve Literal Code First
+
+Rendering patches must explicitly preserve literal code display:
+
+- Inline code remains inline code unless a conservative classifier confirms math.
+- Fenced code with known programming/config languages stays in the code viewer.
+- Shell commands, paths, environment variables, URLs, SQL, JSON, JavaScript, Go,
+  filenames, and currency must not be routed through math rendering.
+- Untagged fenced blocks may become display math only when they look like
+  formulas and are below a bounded size threshold.
+
+### 3. Normalize Only Confirmed Math
+
+For confirmed math source, the normalization plan should cover:
+
+- Outer delimiter stripping for `\(...\)`, `\[...\]`, `$...$`, and `$$...$$`.
+- KaTeX compatibility for text-like commands such as `\text{...}` and
+  `\textrm{...}`.
+- Bare special characters inside text commands: `#`, `%`, `&`, `_`, `$`, `^`,
+  and `~`.
+- No double escaping of already escaped characters.
+- Renderer-specific operator fixes only when the local renderer needs them.
+
+Do not ask DeepSeek to "make the model output less LaTeX." The durable behavior
+is to translate valid model LaTeX into the installed renderer's accepted subset.
+
+### 4. Add Golden Tests Before PR Delivery
+
+Rendering changes need explicit golden cases. At minimum, cover:
+
+- Delimiter stripping
+- LaTeX normalization inside text commands
+- Inline math-like vs real-code classification
+- Single-dollar math gating
+- Fenced-code math detection vs known code languages
+- Large-block skip/cap behavior
+- Fallback behavior for invalid math
+
+If the production typecheck excludes test files, add a separate test typecheck
+config instead of weakening production typecheck.
+
+### 5. Check Performance and Dependency Hygiene
+
+Before final review:
+
+- Preserve existing memoization, deferred rendering, or streaming behavior from
+  the current base branch.
+- Avoid repeated expensive parsing for every token while a message is streaming
+  unless the product explicitly requires live rendered Markdown.
+- Remove stale Markdown/math parser dependencies and stale bundler manual chunks
+  after replacing a renderer pipeline.
+- Prefer local dev dependencies for test runners instead of `npx`.
+
+---
+
+## Delivery Workflow: Commit, Push, and PR
+
+When the user asks for a pushed branch or pull request, this delivery workflow
+runs after patch verification. DeepSeek still does not run commands; Codex owns
+all git and GitHub operations.
+
+### Branch and Commit Discipline
+
+1. Confirm the base branch and current worktree state:
+
+   ```bash
+   git status --short
+   git branch --show-current
+   git remote -v
+   ```
+
+2. Create a task branch, using `codex/` by default:
+
+   ```bash
+   git switch -c codex/<short-task-name>
+   ```
+
+   If the active worktree contains unrelated user changes, create a clean
+   temporary worktree from the intended base and cherry-pick or re-apply only the
+   verified task commit there before publishing. Do not stage unrelated dirty
+   files just to make the PR.
+
+3. Stage only task-owned files. Verify staged scope before commit:
+
+   ```bash
+   git add <task-owned-files>
+   git diff --cached --stat
+   git diff --cached --check
+   git diff --cached
+   ```
+
+4. Commit with a concise behavior-level message:
+
+   ```bash
+   git commit -m "<Verb> <behavior>"
+   ```
+
+### Verification Evidence
+
+Record the commands that prove the change. Prefer both targeted and broad
+checks when practical:
+
+```bash
+# Targeted behavior proof
+<project-specific targeted test>
+
+# Broad smoke or suite
+<project-specific build/test command>
+```
+
+If the broad suite fails on an unrelated flaky test:
+
+- Re-run the exact failing test in isolation.
+- Re-run the changed-area targeted tests.
+- Report the broad command, failing test name, and exact error text in the PR
+  notes. Do not mark the broad suite as passed.
+
+### Push and PR Creation
+
+Push to the official remote first when the user asks for an official PR:
+
+```bash
+git push -u origin <branch>
+```
+
+If the official remote rejects the push because of permissions, push the same
+branch to the fork remote and create a PR against the official base:
+
+```bash
+git push -u fork <branch>
+gh pr create --repo <official-owner>/<repo> --base <base> --head <fork-owner>:<branch>
+```
+
+If the base branch moved during development, verify the final PR commit on top
+of the latest base, not only the stale local branch. Preserve current-base
+behavior found during conflict resolution before pushing.
+
+### Shell-Safe PR Body
+
+Use `--body-file` or stdin for PR bodies. Markdown backticks inside a
+double-quoted shell argument are command substitution in shells such as zsh and
+will corrupt the PR body.
+
+```bash
+gh pr create \
+  --repo <owner>/<repo> \
+  --base <base> \
+  --head <branch> \
+  --title "<title>" \
+  --body-file - <<'EOF'
+## Summary
+- Behavior-level summary.
+
+## Tests
+- `command with backticks safely preserved`
+
+## Notes
+- Any unrelated flaky suite result or manual verification note.
+EOF
+```
+
+Immediately read the PR back and repair malformed bodies:
+
+```bash
+gh pr view <number> --repo <owner>/<repo> --json title,body,url,headRefName,baseRefName,isDraft
+```
+
+---
+
 ## Exit Conditions
 
 ### Success

@@ -502,6 +502,23 @@ class TestConfigFileDetection(unittest.TestCase):
         }
         for name in config_names:
             self.assertIn(name, cc._CONFIG_FILE_NAMES, f"Missing from config set: {name}")
+            self.assertTrue(cc.is_config_file(Path(name)), f"Expected config file: {name}")
+
+    def test_frontend_config_variants_are_recognized(self):
+        config_names = [
+            "tsconfig.test.json",
+            "vite.config.ts",
+            "vitest.config.ts",
+            "jest.config.js",
+            "playwright.config.ts",
+            "eslint.config.mjs",
+            "tailwind.config.js",
+        ]
+        for name in config_names:
+            self.assertTrue(cc.is_config_file(Path(name)), f"Expected config file: {name}")
+
+    def test_non_config_file_is_not_recognized(self):
+        self.assertFalse(cc.is_config_file(Path("src/components/Markdown.tsx")))
 
     def test_config_file_not_treated_as_regular_source(self):
         """When should_skip runs on a config file, it should not be marked as
@@ -607,6 +624,8 @@ class TestIntegrationWorkflow(unittest.TestCase):
         # Create a small simulated repo.
         _make_file(self.repo_root, "README.md", "# My Project\n")
         _make_file(self.repo_root, "pyproject.toml", "[project]\nname='test'\n")
+        _make_file(self.repo_root, "desktop/frontend/vite.config.ts", "export default {}\n")
+        _make_file(self.repo_root, "desktop/frontend/tsconfig.test.json", '{"extends":"./tsconfig.json"}\n')
         _make_file(self.repo_root, "src/main.py", "def main():\n    pass\n")
         _make_file(self.repo_root, "src/utils/helpers.py", "def helper():\n    pass\n")
         _make_file(self.repo_root, "src/__init__.py", "# src package\n")
@@ -634,6 +653,8 @@ class TestIntegrationWorkflow(unittest.TestCase):
                 ("ls-files",): (
                     "README.md\n"
                     "pyproject.toml\n"
+                    "desktop/frontend/vite.config.ts\n"
+                    "desktop/frontend/tsconfig.test.json\n"
                     "src/main.py\n"
                     "src/utils/helpers.py\n"
                     "src/__init__.py\n"
@@ -671,6 +692,8 @@ class TestIntegrationWorkflow(unittest.TestCase):
 
         # Config file included.
         self.assertIn("### pyproject.toml", content)
+        self.assertIn("### desktop/frontend/vite.config.ts", content)
+        self.assertIn("### desktop/frontend/tsconfig.test.json", content)
 
         # Source files included — paths are absolute (resolved), so check for
         # the relative portion appearing somewhere in the output.

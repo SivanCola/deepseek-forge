@@ -72,6 +72,18 @@ class TestPatchTaskClassification(unittest.TestCase):
             "patch_task",
         )
 
+    def test_markdown_math_rendering(self):
+        self.assertEqual(
+            tc.classify_task("fix markdown rendering for KaTeX math in chat messages"),
+            "patch_task",
+        )
+
+    def test_inline_and_fenced_code_rendering(self):
+        self.assertEqual(
+            tc.classify_task("handle inline code and fenced code rendering regressions"),
+            "patch_task",
+        )
+
 
 # ============================================================================
 # Patch review task classification
@@ -268,6 +280,12 @@ class TestChineseBilingualInput(unittest.TestCase):
     def test_chinese_mixed_patch_task(self):
         self.assertEqual(
             tc.classify_task("请修复bug并优化performance"),
+            "patch_task",
+        )
+
+    def test_chinese_markdown_math_rendering(self):
+        self.assertEqual(
+            tc.classify_task("聊天框 markdown 渲染有问题，尤其是数学公式和行内代码"),
             "patch_task",
         )
 

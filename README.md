@@ -11,7 +11,7 @@ Codex plans and verifies. DeepSeek returns unified diffs. You keep local control
 ![plugin](https://img.shields.io/badge/codex-plugin-24292f)
 ![version](https://img.shields.io/badge/version-v0.2.0-blue)
 ![python](https://img.shields.io/badge/python-%3E%3D3.11-3776ab)
-![tests](https://img.shields.io/badge/tests-403%20passing-2ea44f)
+![tests](https://img.shields.io/badge/tests-479%20passing-2ea44f)
 ![license](https://img.shields.io/badge/license-MIT-6f42c1)
 
 </div>
@@ -143,6 +143,51 @@ For forward development tasks (building features from scratch):
 ```
 
 DeepSeek never runs commands, edits files, applies patches, or commits code. It only returns text diffs and JSON reports.
+
+## Delivery Discipline
+
+When a task asks for a pushed branch or PR, deepseek-forge treats delivery as a
+separate Codex-owned phase after patch verification:
+
+- Create a scoped task branch, usually with the `codex/` prefix.
+- If the active worktree has unrelated user changes, publish from a clean
+  temporary worktree based on the intended base branch.
+- Stage only task-owned files and inspect `git diff --cached --stat` plus
+  `git diff --cached --check` before committing.
+- Run targeted checks for the changed behavior and broader checks when feasible.
+  If a broad suite fails on an unrelated flaky test, record the exact failure
+  and also run the isolated failing test.
+- Push to the official remote first when the user asks for an official PR; fall
+  back to a fork head only if permissions require it.
+- If the base branch moved, verify the final PR commit on the latest base rather
+  than only the stale local branch.
+- Create PR bodies with `--body-file` or stdin when Markdown contains backticks
+  or command output, then read the PR back with `gh pr view` to verify the body.
+
+For desktop/webview/media preview tasks, Codex adds a specialized safety review:
+large local media should use controlled URLs or streamed handlers instead of
+base64 JSON IPC; workspace paths must be confined before URL issuance; tokens
+must expire or be bounded; filenames and headers must be escaped with structured
+APIs; and tests should cover `GET`, `HEAD`, invalid tokens, wrong methods, and
+range requests where large viewers such as PDF preview are involved.
+
+## Rendering Discipline for LLM Output
+
+Chat Markdown is treated as a parser and renderer contract, not just UI styling.
+When a task touches Markdown, inline code, fenced code, LaTeX, KaTeX, or math
+rendering, deepseek-forge applies an extra review path:
+
+- Preserve literal code first: shell commands, paths, `$PATH`, URLs, JSON, SQL,
+  JavaScript, Go, filenames, and currency must not be misrouted into math.
+- Detect math at Markdown AST, token, or component boundaries instead of
+  rewriting the entire raw message.
+- Normalize only confirmed math source, including LaTeX-to-KaTeX compatibility
+  for text commands such as `\text{baryon #}`.
+- Require non-fatal renderer fallback plus source/copy affordances for rendered
+  math.
+- Add golden tests for delimiter stripping, normalization, inline-code vs math
+  classification, single-dollar gating, fenced-code detection, and large-block
+  performance caps.
 
 ## Forward Development Loop
 
@@ -363,7 +408,7 @@ CODEX_HOME="$tmp_home" scripts/reinstall-local-plugin.sh
 rm -rf "$tmp_home"
 ```
 
-Current local result: `403 tests, 0 failures`.
+Current local result: `479 tests, 0 failures`.
 
 ## License
 

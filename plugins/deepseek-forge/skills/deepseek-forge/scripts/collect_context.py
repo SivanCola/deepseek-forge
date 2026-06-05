@@ -31,6 +31,7 @@ Uses only stdlib — no external dependencies.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -67,6 +68,24 @@ _CONFIG_FILE_NAMES: set[str] = {
     "setup.py",
     "setup.cfg",
 }
+
+# Config filename patterns that are common in frontend/tooling-heavy projects.
+# These files often decide whether a generated patch actually builds, but their
+# exact basename varies by workspace or test surface.
+_CONFIG_FILE_GLOBS: tuple[str, ...] = (
+    "tsconfig.*.json",
+    "vite.config.*",
+    "vitest.config.*",
+    "jest.config.*",
+    "playwright.config.*",
+    "eslint.config.*",
+    "postcss.config.*",
+    "tailwind.config.*",
+    "webpack.config.*",
+    "rollup.config.*",
+    "next.config.*",
+    "nuxt.config.*",
+)
 
 # Patterns whose match against a file *path* signals that we should skip it.
 #
@@ -130,6 +149,14 @@ def is_lock_file(filepath: Path) -> bool:
         "Gemfile.lock",
         "Pipfile.lock",
     }
+
+
+def is_config_file(filepath: Path) -> bool:
+    """Return True if *filepath* is a project configuration file."""
+    name = filepath.name
+    return name in _CONFIG_FILE_NAMES or any(
+        fnmatch.fnmatchcase(name, pattern) for pattern in _CONFIG_FILE_GLOBS
+    )
 
 
 def is_build_artifact(filepath: Path) -> bool:
@@ -784,8 +811,9 @@ def main(argv: list[str] | None = None) -> None:
                 files_skipped[reason] += 1
                 continue
 
-            if fp.name in _CONFIG_FILE_NAMES:
-                config_contents[fp.name] = _read_file(fp) or "(unreadable)"
+            if is_config_file(fp):
+                rel_name = str(fp.relative_to(repo_root.resolve()))
+                config_contents[rel_name] = _read_file(fp) or "(unreadable)"
                 files_skipped["config file (included separately)"] += 1
                 continue
 
@@ -811,7 +839,7 @@ def main(argv: list[str] | None = None) -> None:
         tree_paths: list[Path] = []
         for fp in tracked_paths:
             skip, _ = should_skip(fp)
-            if not skip or fp.name in _CONFIG_FILE_NAMES:
+            if not skip:
                 tree_paths.append(fp)
         tree_lines = build_file_tree(tree_paths, repo_root)
 

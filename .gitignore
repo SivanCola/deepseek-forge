@@ -1,5 +1,7 @@
 # Runtime artifacts
 .deepseek-forge/
+.codegraph/
+.reasonix/
 
 # Python
 __pycache__/

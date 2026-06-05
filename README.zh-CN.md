@@ -11,7 +11,7 @@ Codex 负责计划和验证。DeepSeek 返回 unified diff。最终控制权仍�
 ![plugin](https://img.shields.io/badge/codex-plugin-24292f)
 ![version](https://img.shields.io/badge/version-v0.2.0-blue)
 ![python](https://img.shields.io/badge/python-%3E%3D3.11-3776ab)
-![tests](https://img.shields.io/badge/tests-403%20passing-2ea44f)
+![tests](https://img.shields.io/badge/tests-479%20passing-2ea44f)
 ![license](https://img.shields.io/badge/license-MIT-6f42c1)
 
 </div>
@@ -122,6 +122,45 @@ Codex 会收集上下文、让 DeepSeek 生成 patch、校验并审查 patch、�
 ```
 
 DeepSeek 不执行命令、不编辑文件、不应用 patch、不提交代码。它只返回文本 diff。
+
+## 交付纪律
+
+当任务要求推送分支或创建 PR 时，deepseek-forge 会把交付视为 patch 验证之后
+由 Codex 独立负责的阶段：
+
+- 创建范围明确的任务分支，默认使用 `codex/` 前缀。
+- 如果当前 worktree 有无关用户改动，从目标 base 创建临时干净 worktree 发布。
+- 只 stage 本任务相关文件，commit 前检查 `git diff --cached --stat` 和
+  `git diff --cached --check`。
+- 对改动行为运行 targeted checks；可行时再运行更大的测试/构建。若大套件因
+  无关 flaky 失败，要记录精确失败，并单独重跑该失败测试。
+- 用户要求官方 PR 时，优先推送官方 remote；只有权限不足时才退回 fork head。
+- 如果 base branch 已经前进，最终 PR commit 必须在最新 base 上重新验证，而不是
+  只验证旧本地分支。
+- PR body 中包含 Markdown 反引号或命令输出时，用 `--body-file` 或 stdin 创建，
+  不要把长 Markdown 放进双引号 shell 参数；创建后用 `gh pr view` 读回确认。
+
+对于 desktop / webview / media preview 类任务，Codex 还需要额外安全审查：
+大型本地媒体应使用受控 URL 或 streaming handler，避免通过 base64 JSON IPC
+搬运；发放 URL 前必须确认 workspace 路径约束；token 必须有过期或容量边界；
+文件名和响应头要用结构化 API 转义；涉及 PDF 等大文件 viewer 时，测试应覆盖
+`GET`、`HEAD`、无效 token、错误 method，以及 range request。
+
+## LLM 输出渲染纪律
+
+聊天 Markdown 会被当作 parser / renderer 契约处理，而不是普通 UI 样式问题。
+当任务涉及 Markdown、inline code、fenced code、LaTeX、KaTeX 或数学公式渲染时，
+deepseek-forge 会进入额外审查路径：
+
+- 优先保护代码字面量：shell 命令、路径、`$PATH`、URL、JSON、SQL、
+  JavaScript、Go、文件名和货币金额不能被误判为 math。
+- 在 Markdown AST、token 或组件边界识别 math，避免对整段原始消息做大范围
+  字符串重写。
+- 只对已确认的 math source 做 normalize，包括 `\text{baryon #}` 这类
+  LaTeX 到 KaTeX 的兼容转换。
+- math renderer 失败时必须非致命，并保留 source / copy 能力。
+- 必须补 golden tests：delimiter stripping、normalization、inline code vs math
+  分类、单美元符号 gating、fenced code 检测，以及大代码块性能边界。
 
 ## Patch Review
 
@@ -286,7 +325,7 @@ CODEX_HOME="$tmp_home" scripts/reinstall-local-plugin.sh
 rm -rf "$tmp_home"
 ```
 
-当前本地结果：`403 tests, 0 failures`。
+当前本地结果：`479 tests, 0 failures`。
 
 ## License
 
